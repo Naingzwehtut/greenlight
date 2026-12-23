@@ -27722,7 +27722,7 @@ var init_timeout = __esm({
 var VERSION7;
 var init_version = __esm({
   "node_modules/@anthropic-ai/sdk/version.mjs"() {
-    VERSION7 = "1.20.0";
+    VERSION7 = "1.22.0";
   }
 });
 
@@ -29253,7 +29253,9 @@ function defaultLogger() {
   const envLevel = readEnv("ANTHROPIC_LOG");
   if (!cachedDefaultLogger || envLevel !== lastEnvLevel) {
     lastEnvLevel = envLevel;
-    cachedDefaultLogger = filterLogger(console, parseLogLevel(envLevel, "process.env['ANTHROPIC_LOG']", filterLogger(console, defaultLogLevel)) ?? defaultLogLevel);
+    const logger2 = filterLogger(console, defaultLogLevel);
+    const level = parseLogLevel(envLevel, "process.env['ANTHROPIC_LOG']", logger2);
+    cachedDefaultLogger = filterLogger(console, level ?? defaultLogLevel);
   }
   return cachedDefaultLogger;
 }
@@ -29670,7 +29672,11 @@ var init_headers = __esm({
             targetHeaders.delete(name);
             nullHeaders.add(lowerName);
           } else {
-            targetHeaders.append(name, value);
+            try {
+              targetHeaders.append(name, value);
+            } catch {
+              throw new TypeError(`The value of the \`${name}\` header contains a line break or another invalid character`);
+            }
             nullHeaders.delete(lowerName);
           }
         }
@@ -29695,13 +29701,15 @@ function resolveOpenTelemetryOptions(option) {
   });
 }
 function optionFromEnv() {
+  const contentMode = readEnv("ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE")?.toLowerCase();
+  const maxContentBytes = readEnv("ANTHROPIC_OPEN_TELEMETRY_TRACES_MAX_CONTENT_BYTES") ?? "";
   return {
     propagation: readEnv("ANTHROPIC_OPEN_TELEMETRY_PROPAGATION")?.toLowerCase() !== "false",
     traces: {
       enabled: readEnv("ANTHROPIC_OPEN_TELEMETRY")?.toLowerCase() !== "false",
-      contentMode: readEnv("ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE")?.toLowerCase() === "content" ? "content" : "metadata_only",
+      contentMode: contentMode === "content" ? "content" : "metadata_only",
       // The variable holds decimal digits only: `1e3` and `0x10` are not sizes.
-      maxContentBytes: Number(/^\d+$/.exec(readEnv("ANTHROPIC_OPEN_TELEMETRY_TRACES_MAX_CONTENT_BYTES") ?? "")?.[0] ?? NaN)
+      maxContentBytes: Number(/^\d+$/.exec(maxContentBytes)?.[0] ?? NaN)
     }
   };
 }
@@ -29736,7 +29744,7 @@ function guardTracing(client, step) {
     return void 0;
   }
 }
-function startApiCallSpan(client, name, options, settings) {
+function startAPICallSpan(client, name, options, settings) {
   if (options?.__span) {
     return options.__span;
   }
@@ -29815,6 +29823,20 @@ function setResponseAttributes(span, name, data) {
     } catch {
     }
   }
+  const sums = SPAN_ATTRIBUTES[name]?.responseSums;
+  if (!sums) {
+    return;
+  }
+  for (const [attribute, paths] of sums.attributes) {
+    try {
+      const counts = summedEntries(data, sums).flatMap((entry) => paths.map((path3) => dig(entry, path3))).filter((count2) => typeof count2 === "number");
+      if (counts.length > 0) {
+        const total = counts.reduce((sum, count2) => sum + count2);
+        span.setAttribute(attribute, total);
+      }
+    } catch {
+    }
+  }
 }
 function dig(data, path3) {
   let value = data;
@@ -29847,6 +29869,11 @@ function headerValue(value, type) {
     return void 0;
   }
   return typeof type === "object" ? items : value;
+}
+function summedEntries(data, { over, types, otherwise }) {
+  const list = dig(data, over);
+  const entries = Array.isArray(list) ? list.filter((entry) => types.includes(entry?.type)) : [];
+  return entries.length > 0 ? entries : [dig(data, otherwise)];
 }
 function serverAttributes(url2) {
   try {
@@ -29913,7 +29940,7 @@ function injectTraceHeaders(span, headers) {
   }
   return values;
 }
-function endApiCallSpan(span, result) {
+function endAPICallSpan(span, result) {
   if (!span.isRecording()) {
     return;
   }
@@ -29993,7 +30020,7 @@ function observeStream(stream2, signal, observer) {
     return iterator2;
   };
 }
-function endApiCallSpanWhenStreamEnds(span, stream2, props) {
+function endAPICallSpanWhenStreamEnds(span, stream2, props) {
   if (!span.isRecording())
     return;
   span.setAttribute(ATTR_HTTP_RESPONSE_STATUS_CODE, props.response.status);
@@ -30104,27 +30131,37 @@ var init_tracing = __esm({
         response: [
           ["gen_ai.response.id", ["id"], "string"],
           ["gen_ai.response.model", ["model"], "string"],
-          ["gen_ai.usage.cache_write.input_tokens", ["usage", "cache_creation_input_tokens"], "integer"],
-          ["gen_ai.usage.cache_read.input_tokens", ["usage", "cache_read_input_tokens"], "integer"],
-          [
-            "anthropic.usage.cache_creation.ephemeral_5m_input_tokens",
-            ["usage", "cache_creation", "ephemeral_5m_input_tokens"],
-            "integer"
-          ],
-          [
-            "anthropic.usage.cache_creation.ephemeral_1h_input_tokens",
-            ["usage", "cache_creation", "ephemeral_1h_input_tokens"],
-            "integer"
-          ],
           ["anthropic.response.service_tier", ["usage", "service_tier"], "string"],
-          ["gen_ai.usage.output_tokens", ["usage", "output_tokens"], "integer"],
           [
             "gen_ai.usage.reasoning.output_tokens",
             ["usage", "output_tokens_details", "thinking_tokens"],
             "integer"
           ],
-          ["anthropic.message.stop_reason", ["stop_reason"], "string"]
-        ]
+          ["anthropic.message.stop_reason", ["stop_reason"], "string"],
+          ["anthropic.message.stop_details.category", ["stop_details", "category"], "string"]
+        ],
+        responseSums: {
+          over: ["usage", "iterations"],
+          types: ["message", "fallback_message"],
+          otherwise: ["usage"],
+          attributes: [
+            [
+              "gen_ai.usage.input_tokens",
+              [["input_tokens"], ["cache_read_input_tokens"], ["cache_creation_input_tokens"]]
+            ],
+            ["gen_ai.usage.output_tokens", [["output_tokens"]]],
+            ["gen_ai.usage.cache_read.input_tokens", [["cache_read_input_tokens"]]],
+            ["gen_ai.usage.cache_write.input_tokens", [["cache_creation_input_tokens"]]],
+            [
+              "anthropic.usage.cache_creation.ephemeral_5m_input_tokens",
+              [["cache_creation", "ephemeral_5m_input_tokens"]]
+            ],
+            [
+              "anthropic.usage.cache_creation.ephemeral_1h_input_tokens",
+              [["cache_creation", "ephemeral_1h_input_tokens"]]
+            ]
+          ]
+        }
       },
       "anthropic.messages.count_tokens": {
         request: [["gen_ai.request.model", ["model"], "string"]],
@@ -30347,7 +30384,7 @@ var init_uploads = __esm({
       } catch (error63) {
         const span = opts.__span?.span;
         if (span) {
-          guardTracing(typeof fetch3 === "function" ? void 0 : fetch3, () => endApiCallSpan(span, { status: "error", options: opts, error: error63 }));
+          guardTracing(typeof fetch3 === "function" ? void 0 : fetch3, () => endAPICallSpan(span, { status: "error", options: opts, error: error63 }));
         }
         throw error63;
       }
@@ -30398,7 +30435,7 @@ var init_uploads = __esm({
 });
 
 // node_modules/@anthropic-ai/sdk/lib/internal/tracing/attributes.mjs
-var ATTR_GEN_AI_AGENT_ID, ATTR_GEN_AI_INPUT_MESSAGES, ATTR_GEN_AI_OPERATION_NAME, ATTR_GEN_AI_OUTPUT_MESSAGES, ATTR_GEN_AI_OUTPUT_TYPE, ATTR_GEN_AI_REQUEST_MODEL, ATTR_GEN_AI_REQUEST_STOP_SEQUENCES, ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK, ATTR_GEN_AI_SYSTEM_INSTRUCTIONS, ATTR_GEN_AI_TOOL_CALL_ARGUMENTS, ATTR_GEN_AI_TOOL_CALL_ID, ATTR_GEN_AI_TOOL_DESCRIPTION, ATTR_GEN_AI_TOOL_NAME, ATTR_GEN_AI_TOOL_TYPE, ATTR_GEN_AI_USAGE_INPUT_TOKENS, GEN_AI_OPERATION_NAME_VALUE_EXECUTE_TOOL, GEN_AI_OPERATION_NAME_VALUE_INVOKE_AGENT, GEN_AI_OUTPUT_TYPE_VALUE_JSON, GEN_AI_TOOL_TYPE_VALUE_FUNCTION, ATTR_ANTHROPIC_CONTENT_TRUNCATED, ATTR_ANTHROPIC_TOOL_RESULT_CONTENT, ATTR_ANTHROPIC_TOOLSET_NAME, ATTR_ANTHROPIC_USAGE_COMPACTION_INPUT_TOKENS, ATTR_ANTHROPIC_USAGE_COMPACTION_OUTPUT_TOKENS;
+var ATTR_GEN_AI_AGENT_ID, ATTR_GEN_AI_INPUT_MESSAGES, ATTR_GEN_AI_OPERATION_NAME, ATTR_GEN_AI_OUTPUT_MESSAGES, ATTR_GEN_AI_OUTPUT_TYPE, ATTR_GEN_AI_REQUEST_MODEL, ATTR_GEN_AI_REQUEST_STOP_SEQUENCES, ATTR_GEN_AI_RESPONSE_TIME_TO_FIRST_CHUNK, ATTR_GEN_AI_SYSTEM_INSTRUCTIONS, ATTR_GEN_AI_TOOL_CALL_ARGUMENTS, ATTR_GEN_AI_TOOL_CALL_ID, ATTR_GEN_AI_TOOL_DESCRIPTION, ATTR_GEN_AI_TOOL_NAME, ATTR_GEN_AI_TOOL_TYPE, GEN_AI_OPERATION_NAME_VALUE_EXECUTE_TOOL, GEN_AI_OPERATION_NAME_VALUE_INVOKE_AGENT, GEN_AI_OUTPUT_TYPE_VALUE_JSON, GEN_AI_TOOL_TYPE_VALUE_FUNCTION, ATTR_ANTHROPIC_CONTENT_TRUNCATED, ATTR_ANTHROPIC_TOOL_RESULT_CONTENT, ATTR_ANTHROPIC_TOOLSET_NAME, ATTR_ANTHROPIC_USAGE_COMPACTION_INPUT_TOKENS, ATTR_ANTHROPIC_USAGE_COMPACTION_OUTPUT_TOKENS;
 var init_attributes = __esm({
   "node_modules/@anthropic-ai/sdk/lib/internal/tracing/attributes.mjs"() {
     init_tracing();
@@ -30417,7 +30454,6 @@ var init_attributes = __esm({
     ATTR_GEN_AI_TOOL_DESCRIPTION = "gen_ai.tool.description";
     ATTR_GEN_AI_TOOL_NAME = "gen_ai.tool.name";
     ATTR_GEN_AI_TOOL_TYPE = "gen_ai.tool.type";
-    ATTR_GEN_AI_USAGE_INPUT_TOKENS = "gen_ai.usage.input_tokens";
     GEN_AI_OPERATION_NAME_VALUE_EXECUTE_TOOL = "execute_tool";
     GEN_AI_OPERATION_NAME_VALUE_INVOKE_AGENT = "invoke_agent";
     GEN_AI_OUTPUT_TYPE_VALUE_JSON = "json";
@@ -30708,13 +30744,7 @@ var init_content = __esm({
 
 // node_modules/@anthropic-ai/sdk/lib/internal/tracing/response.mjs
 function setUsageSumAttributes(span, usage, complete) {
-  if (!isObj(usage)) {
-    return;
-  }
-  if (typeof usage["input_tokens"] === "number") {
-    span.setAttribute(ATTR_GEN_AI_USAGE_INPUT_TOKENS, inputTokens(usage));
-  }
-  if (!complete) {
+  if (!complete || !isObj(usage)) {
     return;
   }
   const iterations = Array.isArray(usage["iterations"]) ? usage["iterations"] : [];
@@ -30811,11 +30841,11 @@ function recordStreamedMessageContent(client, call, body, message) {
     loggerFor(client).debug("could not record the streamed message on its span", problem);
   }
 }
-function endAnthropicApiCallSpanWhenStreamEnds(client, span, stream2, props) {
+function endAnthropicAPICallSpanWhenStreamEnds(client, span, stream2, props) {
   if (props.options.__span?.name === "anthropic.messages.create" && stream2 instanceof Stream) {
     endMessagesCreateSpanWhenStreamEnds(client, span, stream2, props);
   } else {
-    endApiCallSpanWhenStreamEnds(span, stream2, props);
+    endAPICallSpanWhenStreamEnds(span, stream2, props);
   }
 }
 function endMessagesCreateSpanWhenStreamEnds(client, span, stream2, props) {
@@ -30864,6 +30894,9 @@ function endMessagesCreateSpanWhenStreamEnds(client, span, stream2, props) {
               }
               if (event.delta.stop_reason != null) {
                 message["stop_reason"] = event.delta.stop_reason;
+              }
+              if (event.delta.stop_details != null) {
+                message["stop_details"] = event.delta.stop_details;
               }
               sawMessageDelta = true;
             }
@@ -30947,6 +30980,7 @@ var init_streaming2 = __esm({
     init_response();
     FINAL_FROM_MESSAGE_DELTA = [
       ["stop_reason"],
+      ["stop_details"],
       ["usage", "output_tokens"],
       ["usage", "output_tokens_details"]
     ];
@@ -31202,7 +31236,7 @@ var init_api_promise = __esm({
             const span = props.options.__span?.span;
             if (span && !this.parsedPromise) {
               const result = { status: "success", ...props, data: void 0 };
-              guardTracing(__classPrivateFieldGet(this, _APIPromise_client, "f"), () => endApiCallSpan(span, result));
+              guardTracing(__classPrivateFieldGet(this, _APIPromise_client, "f"), () => endAPICallSpan(span, result));
             }
             return props.response;
           });
@@ -31272,15 +31306,15 @@ var init_api_promise = __esm({
             data = await this.parseResponseRetrying(props);
           } catch (error63) {
             const result2 = { status: "error", ...props, error: error63 };
-            guardTracing(__classPrivateFieldGet(this, _APIPromise_client, "f"), () => endApiCallSpan(span, result2));
+            guardTracing(__classPrivateFieldGet(this, _APIPromise_client, "f"), () => endAPICallSpan(span, result2));
             throw error63;
           }
           const result = { status: "success", ...props, data };
           guardTracing(__classPrivateFieldGet(this, _APIPromise_client, "f"), () => setCreatedIDAttribute(call, data));
           if (props.options.stream && isAsyncIterable(data)) {
-            guardTracing(__classPrivateFieldGet(this, _APIPromise_client, "f"), () => endAnthropicApiCallSpanWhenStreamEnds(__classPrivateFieldGet(this, _APIPromise_client, "f"), span, data, props));
+            guardTracing(__classPrivateFieldGet(this, _APIPromise_client, "f"), () => endAnthropicAPICallSpanWhenStreamEnds(__classPrivateFieldGet(this, _APIPromise_client, "f"), span, data, props));
           } else {
-            guardTracing(__classPrivateFieldGet(this, _APIPromise_client, "f"), () => endApiCallSpan(span, result));
+            guardTracing(__classPrivateFieldGet(this, _APIPromise_client, "f"), () => endAPICallSpan(span, result));
           }
           return data;
         }
@@ -31857,7 +31891,7 @@ var init_pagination = __esm({
           const span = this.options.__span;
           return await __classPrivateFieldGet(this, _AbstractPage_client, "f").requestAPIList(this.constructor, {
             ...nextOptions,
-            __span: span && startApiCallSpan(__classPrivateFieldGet(this, _AbstractPage_client, "f"), span.name, { openTelemetry: this.options.openTelemetry }, {
+            __span: span && startAPICallSpan(__classPrivateFieldGet(this, _AbstractPage_client, "f"), span.name, { openTelemetry: this.options.openTelemetry }, {
               route: span.route,
               queryParams: span.queryParams,
               contentQueryParams: span.contentQueryParams,
@@ -32161,7 +32195,7 @@ var init_files = __esm({
               { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
               options?.headers
             ]),
-            __span: startApiCallSpan(this._client, "anthropic.files.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.files.list", options, {
               route: "/v1/files",
               queryParams: ["ids", "limit", "page"]
             })
@@ -32188,7 +32222,7 @@ var init_files = __esm({
               { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
               options?.headers
             ]),
-            __span: startApiCallSpan(this._client, "anthropic.files.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.files.delete", options, {
               route: "/v1/files/{file_id}",
               attributes: { "anthropic.file.id": fileID2 }
             })
@@ -32224,7 +32258,7 @@ var init_files = __esm({
               options?.headers
             ]),
             __binaryResponse: true,
-            __span: startApiCallSpan(this._client, "anthropic.files.download", options, {
+            __span: startAPICallSpan(this._client, "anthropic.files.download", options, {
               route: "/v1/files/{file_id}/content",
               attributes: { "anthropic.file.id": fileID2 }
             })
@@ -32253,7 +32287,7 @@ var init_files = __esm({
               { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
               options?.headers
             ]),
-            __span: startApiCallSpan(this._client, "anthropic.files.retrieve_metadata", options, {
+            __span: startAPICallSpan(this._client, "anthropic.files.retrieve_metadata", options, {
               route: "/v1/files/{file_id}",
               attributes: { "anthropic.file.id": fileID2 }
             })
@@ -32285,7 +32319,7 @@ var init_files = __esm({
               stainlessHelperHeaderFromFile(body.file),
               options?.headers
             ]),
-            __span: startApiCallSpan(this._client, "anthropic.files.upload", options, {
+            __span: startAPICallSpan(this._client, "anthropic.files.upload", options, {
               route: "/v1/files",
               createdIDAttribute: "anthropic.file.id"
             })
@@ -32301,7 +32335,7 @@ var init_files = __esm({
 });
 
 // node_modules/@anthropic-ai/sdk/resources/shared.mjs
-var ClaudeCodeKeyCreatorNotMemberError, ClaudeCodeVersionTooOldError, CMEKKeyDisabledError, CMEKKeyNetworkBlockedError, InferenceGeoRequiredError, OrganizationOnHoldError, OrganizationTypeNotSupportedError, OrganizationURLFetchDisabledError, ParentOrganizationRequiredError, RequestBodyEncodingInvalidError, RequestBodyEncodingUnsupportedError, RequestJSONValuesLimitExceededError, WorkspaceHumanReviewDisabledError, LinkedOrganizationBillingUnavailableError, LinkedOrganizationSpendLimitReachedError, LinkedBillingRequiredError, SandboxEgressRestrictedError, RequestBodyTooLargeAfterDecodingError, ContractSpendLimitReachedError, EnforcedSpendLimitReachedError, RampLimitExceededError, CMEKContextUnavailableError, CMEKKeyUnreachableError, StorageNotReadyError;
+var ClaudeCodeKeyCreatorNotMemberError, ClaudeCodeVersionTooOldError, CMEKKeyDisabledError, CMEKKeyNetworkBlockedError, InferenceGeoRequiredError, OrganizationOnHoldError, OrganizationTypeNotSupportedError, OrganizationURLFetchDisabledError, ParentOrganizationRequiredError, RequestBodyEncodingInvalidError, RequestBodyEncodingUnsupportedError, RequestJSONValuesLimitExceededError, UnsupportedCharsetError, WorkspaceHumanReviewDisabledError, LinkedOrganizationBillingUnavailableError, LinkedOrganizationSpendLimitReachedError, LinkedBillingRequiredError, SandboxEgressRestrictedError, SkillNameTakenError, RequestBodyTooLargeAfterDecodingError, ContractSpendLimitReachedError, EnforcedSpendLimitReachedError, RampLimitExceededError, CMEKContextUnavailableError, CMEKKeyUnreachableError, StorageNotReadyError;
 var init_shared = __esm({
   "node_modules/@anthropic-ai/sdk/resources/shared.mjs"() {
     init_error();
@@ -32377,6 +32411,12 @@ var init_shared = __esm({
       RequestJSONValuesLimitExceededError2._errorName = "RequestJSONValuesLimitExceededError";
       return RequestJSONValuesLimitExceededError2;
     })();
+    UnsupportedCharsetError = /* @__PURE__ */ (() => {
+      class UnsupportedCharsetError2 extends BadRequestError {
+      }
+      UnsupportedCharsetError2._errorName = "UnsupportedCharsetError";
+      return UnsupportedCharsetError2;
+    })();
     WorkspaceHumanReviewDisabledError = /* @__PURE__ */ (() => {
       class WorkspaceHumanReviewDisabledError2 extends BadRequestError {
       }
@@ -32406,6 +32446,12 @@ var init_shared = __esm({
       }
       SandboxEgressRestrictedError2._errorName = "SandboxEgressRestrictedError";
       return SandboxEgressRestrictedError2;
+    })();
+    SkillNameTakenError = /* @__PURE__ */ (() => {
+      class SkillNameTakenError2 extends ConflictError {
+      }
+      SkillNameTakenError2._errorName = "SkillNameTakenError";
+      return SkillNameTakenError2;
     })();
     RequestBodyTooLargeAfterDecodingError = /* @__PURE__ */ (() => {
       class RequestBodyTooLargeAfterDecodingError2 extends ContentTooLargeError {
@@ -32485,7 +32531,7 @@ var init_deployment_runs = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.deployment_runs.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.deployment_runs.retrieve", options, {
             route: "/v1/deployment_runs/{deployment_run_id}",
             attributes: { "anthropic.deployment_run.id": deploymentRunID }
           })
@@ -32515,7 +32561,7 @@ var init_deployment_runs = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.deployment_runs.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.deployment_runs.list", options, {
             route: "/v1/deployment_runs",
             queryParams: [
               "created_at[gt]",
@@ -32585,7 +32631,7 @@ var init_deployments = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.deployments.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.deployments.create", options, {
             route: "/v1/deployments",
             createdIDAttribute: "anthropic.deployment.id"
           })
@@ -32614,7 +32660,7 @@ var init_deployments = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.deployments.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.deployments.retrieve", options, {
             route: "/v1/deployments/{deployment_id}",
             attributes: { "anthropic.deployment.id": deploymentID }
           })
@@ -32645,7 +32691,7 @@ var init_deployments = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.deployments.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.deployments.update", options, {
             route: "/v1/deployments/{deployment_id}",
             attributes: { "anthropic.deployment.id": deploymentID }
           })
@@ -32675,7 +32721,7 @@ var init_deployments = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.deployments.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.deployments.list", options, {
             route: "/v1/deployments",
             queryParams: [
               "agent_id",
@@ -32712,7 +32758,7 @@ var init_deployments = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.deployments.archive", options, {
+          __span: startAPICallSpan(this._client, "anthropic.deployments.archive", options, {
             route: "/v1/deployments/{deployment_id}/archive",
             attributes: { "anthropic.deployment.id": deploymentID }
           })
@@ -32741,7 +32787,7 @@ var init_deployments = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.deployments.pause", options, {
+          __span: startAPICallSpan(this._client, "anthropic.deployments.pause", options, {
             route: "/v1/deployments/{deployment_id}/pause",
             attributes: { "anthropic.deployment.id": deploymentID }
           })
@@ -32770,7 +32816,7 @@ var init_deployments = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.deployments.run", options, {
+          __span: startAPICallSpan(this._client, "anthropic.deployments.run", options, {
             route: "/v1/deployments/{deployment_id}/run",
             attributes: { "anthropic.deployment.id": deploymentID }
           })
@@ -32799,7 +32845,7 @@ var init_deployments = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.deployments.unpause", options, {
+          __span: startAPICallSpan(this._client, "anthropic.deployments.unpause", options, {
             route: "/v1/deployments/{deployment_id}/unpause",
             attributes: { "anthropic.deployment.id": deploymentID }
           })
@@ -32853,7 +32899,7 @@ var init_dreams = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.dreams.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.dreams.create", options, {
             route: "/v1/dreams",
             createdIDAttribute: "anthropic.dream.id"
           })
@@ -32887,7 +32933,7 @@ var init_dreams = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.dreams.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.dreams.retrieve", options, {
             route: "/v1/dreams/{dream_id}",
             attributes: { "anthropic.dream.id": dreamID }
           })
@@ -32923,7 +32969,7 @@ var init_dreams = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.dreams.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.dreams.list", options, {
             route: "/v1/dreams",
             queryParams: ["created_at[gt]", "created_at[lt]", "include_archived", "limit", "page", "statuses"]
           })
@@ -32960,7 +33006,7 @@ var init_dreams = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.dreams.archive", options, {
+          __span: startAPICallSpan(this._client, "anthropic.dreams.archive", options, {
             route: "/v1/dreams/{dream_id}/archive",
             attributes: { "anthropic.dream.id": dreamID }
           })
@@ -32997,7 +33043,7 @@ var init_dreams = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.dreams.cancel", options, {
+          __span: startAPICallSpan(this._client, "anthropic.dreams.cancel", options, {
             route: "/v1/dreams/{dream_id}/cancel",
             attributes: { "anthropic.dream.id": dreamID }
           })
@@ -33048,7 +33094,7 @@ var init_files2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.files.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.files.list", options, {
             route: "/v1/files",
             queryParams: ["ids", "limit", "page", "scope_id"]
           })
@@ -33081,7 +33127,7 @@ var init_files2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.files.delete", options, {
+          __span: startAPICallSpan(this._client, "anthropic.files.delete", options, {
             route: "/v1/files/{file_id}",
             attributes: { "anthropic.file.id": fileID2 }
           })
@@ -33121,7 +33167,7 @@ var init_files2 = __esm({
           ]),
           __qualifiers: { beta: "true" },
           __binaryResponse: true,
-          __span: startApiCallSpan(this._client, "anthropic.files.download", options, {
+          __span: startAPICallSpan(this._client, "anthropic.files.download", options, {
             route: "/v1/files/{file_id}/content",
             attributes: { "anthropic.file.id": fileID2 }
           })
@@ -33153,7 +33199,7 @@ var init_files2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.files.retrieve_metadata", options, {
+          __span: startAPICallSpan(this._client, "anthropic.files.retrieve_metadata", options, {
             route: "/v1/files/{file_id}",
             attributes: { "anthropic.file.id": fileID2 }
           })
@@ -33189,7 +33235,7 @@ var init_files2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.files.upload", options, {
+          __span: startAPICallSpan(this._client, "anthropic.files.upload", options, {
             route: "/v1/files",
             createdIDAttribute: "anthropic.file.id"
           })
@@ -33237,7 +33283,7 @@ var init_models = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.models.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.models.retrieve", options, {
             route: "/v1/models/{model_id}",
             attributes: { "anthropic.model.id": modelID }
           })
@@ -33273,7 +33319,7 @@ var init_models = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.models.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.models.list", options, {
             route: "/v1/models",
             queryParams: ["after_id", "before_id", "lifecycle", "limit"]
           })
@@ -34142,7 +34188,7 @@ var init_versions = __esm({
           ]),
           __qualifiers: { beta: "true" },
           __sensitiveProperties: [["data", "mcp_servers", "url"]],
-          __span: startApiCallSpan(this._client, "anthropic.agents.versions.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.agents.versions.list", options, {
             route: "/v1/agents/{agent_id}/versions",
             queryParams: ["limit", "page"],
             attributes: { "gen_ai.agent.id": agentID }
@@ -34200,7 +34246,7 @@ var init_agents = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["mcp_servers", "url"]],
-            __span: startApiCallSpan(this._client, "anthropic.agents.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.agents.create", options, {
               route: "/v1/agents",
               createdIDAttribute: "gen_ai.agent.id"
             })
@@ -34231,7 +34277,7 @@ var init_agents = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["mcp_servers", "url"]],
-            __span: startApiCallSpan(this._client, "anthropic.agents.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.agents.retrieve", options, {
               route: "/v1/agents/{agent_id}",
               queryParams: ["version"],
               attributes: { "gen_ai.agent.id": agentID }
@@ -34264,7 +34310,7 @@ var init_agents = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["mcp_servers", "url"]],
-            __span: startApiCallSpan(this._client, "anthropic.agents.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.agents.update", options, {
               route: "/v1/agents/{agent_id}",
               attributes: { "gen_ai.agent.id": agentID }
             })
@@ -34295,7 +34341,7 @@ var init_agents = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["data", "mcp_servers", "url"]],
-            __span: startApiCallSpan(this._client, "anthropic.agents.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.agents.list", options, {
               route: "/v1/agents",
               queryParams: ["created_at[gte]", "created_at[lte]", "include_archived", "limit", "page"]
             })
@@ -34325,7 +34371,7 @@ var init_agents = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["mcp_servers", "url"]],
-            __span: startApiCallSpan(this._client, "anthropic.agents.archive", options, {
+            __span: startAPICallSpan(this._client, "anthropic.agents.archive", options, {
               route: "/v1/agents/{agent_id}/archive",
               attributes: { "gen_ai.agent.id": agentID }
             })
@@ -34374,7 +34420,7 @@ var init_cases = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.compliance.review.cases.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.compliance.review.cases.retrieve", options, {
             route: "/v1/compliance/review/cases/{case_id}",
             attributes: { "anthropic.compliance.review.case.id": caseID }
           })
@@ -34414,7 +34460,7 @@ var init_cases = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.compliance.review.cases.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.compliance.review.cases.list", options, {
             route: "/v1/compliance/review/cases",
             queryParams: [
               "created_at[gt]",
@@ -34469,7 +34515,7 @@ var init_cases = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.compliance.review.cases.respond", options, {
+          __span: startAPICallSpan(this._client, "anthropic.compliance.review.cases.respond", options, {
             route: "/v1/compliance/review/cases/{case_id}/respond",
             attributes: { "anthropic.compliance.review.case.id": caseID }
           })
@@ -34526,7 +34572,7 @@ var init_items = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.compliance.review.items.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.compliance.review.items.retrieve", options, {
             route: "/v1/compliance/review/items/{item_id}",
             attributes: { "anthropic.compliance.review.item.id": itemID }
           })
@@ -34575,7 +34621,7 @@ var init_notices = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.compliance.review.notices.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.compliance.review.notices.list", options, {
             route: "/v1/compliance/review/notices",
             queryParams: [
               "case_id",
@@ -39761,7 +39807,7 @@ var init_work = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["secret"]],
-            __span: startApiCallSpan(this._client, "anthropic.environments.work.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.environments.work.retrieve", options, {
               route: "/v1/environments/{environment_id}/work/{work_id}",
               attributes: { "anthropic.environment.id": environment_id, "anthropic.environment.work.id": workID }
             })
@@ -39804,7 +39850,7 @@ var init_work = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["secret"]],
-            __span: startApiCallSpan(this._client, "anthropic.environments.work.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.environments.work.update", options, {
               route: "/v1/environments/{environment_id}/work/{work_id}",
               attributes: { "anthropic.environment.id": environment_id, "anthropic.environment.work.id": workID }
             })
@@ -39841,7 +39887,7 @@ var init_work = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["data", "secret"]],
-            __span: startApiCallSpan(this._client, "anthropic.environments.work.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.environments.work.list", options, {
               route: "/v1/environments/{environment_id}/work",
               queryParams: ["limit", "page"],
               attributes: { "anthropic.environment.id": environmentID }
@@ -39875,7 +39921,7 @@ var init_work = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["secret"]],
-            __span: startApiCallSpan(this._client, "anthropic.environments.work.ack", options, {
+            __span: startAPICallSpan(this._client, "anthropic.environments.work.ack", options, {
               route: "/v1/environments/{environment_id}/work/{work_id}/ack",
               attributes: { "anthropic.environment.id": environment_id, "anthropic.environment.work.id": workID }
             })
@@ -39909,7 +39955,7 @@ var init_work = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.environments.work.heartbeat", options, {
+            __span: startAPICallSpan(this._client, "anthropic.environments.work.heartbeat", options, {
               route: "/v1/environments/{environment_id}/work/{work_id}/heartbeat",
               queryParams: ["desired_ttl_seconds", "expected_last_heartbeat"],
               attributes: { "anthropic.environment.id": environment_id, "anthropic.environment.work.id": workID }
@@ -39946,7 +39992,7 @@ var init_work = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["secret"]],
-            __span: startApiCallSpan(this._client, "anthropic.environments.work.poll", options, {
+            __span: startAPICallSpan(this._client, "anthropic.environments.work.poll", options, {
               route: "/v1/environments/{environment_id}/work/poll",
               queryParams: ["block_ms", "reclaim_older_than_ms"],
               attributes: { "anthropic.environment.id": environmentID }
@@ -39979,7 +40025,7 @@ var init_work = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.environments.work.stats", options, {
+            __span: startAPICallSpan(this._client, "anthropic.environments.work.stats", options, {
               route: "/v1/environments/{environment_id}/work/stats",
               attributes: { "anthropic.environment.id": environmentID }
             })
@@ -40013,7 +40059,7 @@ var init_work = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["secret"]],
-            __span: startApiCallSpan(this._client, "anthropic.environments.work.stop", options, {
+            __span: startAPICallSpan(this._client, "anthropic.environments.work.stop", options, {
               route: "/v1/environments/{environment_id}/work/{work_id}/stop",
               attributes: { "anthropic.environment.id": environment_id, "anthropic.environment.work.id": workID }
             })
@@ -40132,7 +40178,7 @@ var init_environments2 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.environments.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.environments.create", options, {
               route: "/v1/environments",
               createdIDAttribute: "anthropic.environment.id"
             })
@@ -40164,7 +40210,7 @@ var init_environments2 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.environments.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.environments.retrieve", options, {
               route: "/v1/environments/{environment_id}",
               attributes: { "anthropic.environment.id": environmentID }
             })
@@ -40201,7 +40247,7 @@ var init_environments2 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.environments.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.environments.update", options, {
               route: "/v1/environments/{environment_id}",
               attributes: { "anthropic.environment.id": environmentID }
             })
@@ -40234,7 +40280,7 @@ var init_environments2 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.environments.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.environments.list", options, {
               route: "/v1/environments",
               queryParams: ["include_archived", "limit", "page"]
             })
@@ -40266,7 +40312,7 @@ var init_environments2 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.environments.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.environments.delete", options, {
               route: "/v1/environments/{environment_id}",
               attributes: { "anthropic.environment.id": environmentID }
             })
@@ -40299,7 +40345,7 @@ var init_environments2 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.environments.archive", options, {
+            __span: startAPICallSpan(this._client, "anthropic.environments.archive", options, {
               route: "/v1/environments/{environment_id}/archive",
               attributes: { "anthropic.environment.id": environmentID }
             })
@@ -40355,7 +40401,7 @@ var init_memories2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.memory_stores.memories.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.memory_stores.memories.create", options, {
             route: "/v1/memory_stores/{memory_store_id}/memories",
             queryParams: ["view"],
             attributes: { "gen_ai.memory.store.id": memoryStoreID },
@@ -40388,7 +40434,7 @@ var init_memories2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.memory_stores.memories.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.memory_stores.memories.retrieve", options, {
             route: "/v1/memory_stores/{memory_store_id}/memories/{memory_id}",
             queryParams: ["view"],
             attributes: { "gen_ai.memory.store.id": memory_store_id, "gen_ai.memory.record.id": memoryID }
@@ -40421,7 +40467,7 @@ var init_memories2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.memory_stores.memories.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.memory_stores.memories.update", options, {
             route: "/v1/memory_stores/{memory_store_id}/memories/{memory_id}",
             queryParams: ["view"],
             attributes: { "gen_ai.memory.store.id": memory_store_id, "gen_ai.memory.record.id": memoryID }
@@ -40454,7 +40500,7 @@ var init_memories2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.memory_stores.memories.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.memory_stores.memories.list", options, {
             route: "/v1/memory_stores/{memory_store_id}/memories",
             queryParams: ["depth", "limit", "page", "path_prefix", "view"],
             contentQueryParams: ["page"],
@@ -40487,7 +40533,7 @@ var init_memories2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.memory_stores.memories.delete", options, {
+          __span: startAPICallSpan(this._client, "anthropic.memory_stores.memories.delete", options, {
             route: "/v1/memory_stores/{memory_store_id}/memories/{memory_id}",
             queryParams: ["expected_content_sha256"],
             attributes: { "gen_ai.memory.store.id": memory_store_id, "gen_ai.memory.record.id": memoryID }
@@ -40533,7 +40579,7 @@ var init_memory_versions = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.memory_stores.memory_versions.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.memory_stores.memory_versions.retrieve", options, {
             route: "/v1/memory_stores/{memory_store_id}/memory_versions/{memory_version_id}",
             queryParams: ["view"],
             attributes: {
@@ -40569,7 +40615,7 @@ var init_memory_versions = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.memory_stores.memory_versions.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.memory_stores.memory_versions.list", options, {
             route: "/v1/memory_stores/{memory_store_id}/memory_versions",
             queryParams: [
               "api_key_id",
@@ -40611,7 +40657,7 @@ var init_memory_versions = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.memory_stores.memory_versions.redact", options, {
+          __span: startAPICallSpan(this._client, "anthropic.memory_stores.memory_versions.redact", options, {
             route: "/v1/memory_stores/{memory_store_id}/memory_versions/{memory_version_id}/redact",
             attributes: {
               "gen_ai.memory.store.id": memory_store_id,
@@ -40666,7 +40712,7 @@ var init_memory_stores = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.memory_stores.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.memory_stores.create", options, {
               route: "/v1/memory_stores",
               createdIDAttribute: "gen_ai.memory.store.id"
             })
@@ -40695,7 +40741,7 @@ var init_memory_stores = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.memory_stores.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.memory_stores.retrieve", options, {
               route: "/v1/memory_stores/{memory_store_id}",
               attributes: { "gen_ai.memory.store.id": memoryStoreID }
             })
@@ -40726,7 +40772,7 @@ var init_memory_stores = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.memory_stores.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.memory_stores.update", options, {
               route: "/v1/memory_stores/{memory_store_id}",
               attributes: { "gen_ai.memory.store.id": memoryStoreID }
             })
@@ -40756,7 +40802,7 @@ var init_memory_stores = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.memory_stores.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.memory_stores.list", options, {
               route: "/v1/memory_stores",
               queryParams: ["created_at[gte]", "created_at[lte]", "include_archived", "limit", "page"]
             })
@@ -40783,7 +40829,7 @@ var init_memory_stores = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.memory_stores.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.memory_stores.delete", options, {
               route: "/v1/memory_stores/{memory_store_id}",
               attributes: { "gen_ai.memory.store.id": memoryStoreID }
             })
@@ -40810,7 +40856,7 @@ var init_memory_stores = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.memory_stores.archive", options, {
+            __span: startAPICallSpan(this._client, "anthropic.memory_stores.archive", options, {
               route: "/v1/memory_stores/{memory_store_id}/archive",
               attributes: { "gen_ai.memory.store.id": memoryStoreID }
             })
@@ -40943,7 +40989,7 @@ var init_batches = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.messages.batches.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.messages.batches.create", options, {
             route: "/v1/messages/batches",
             // A request without `requests` is for the API to refuse, not for this line to throw on.
             attributes: { "anthropic.message.batch.request_count": body.requests?.length },
@@ -40982,7 +41028,7 @@ var init_batches = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.messages.batches.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.messages.batches.retrieve", options, {
             route: "/v1/messages/batches/{message_batch_id}",
             attributes: { "anthropic.message.batch.id": messageBatchID }
           })
@@ -41019,7 +41065,7 @@ var init_batches = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.messages.batches.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.messages.batches.list", options, {
             route: "/v1/messages/batches",
             queryParams: ["after_id", "before_id", "limit"]
           })
@@ -41057,7 +41103,7 @@ var init_batches = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.messages.batches.delete", options, {
+          __span: startAPICallSpan(this._client, "anthropic.messages.batches.delete", options, {
             route: "/v1/messages/batches/{message_batch_id}",
             attributes: { "anthropic.message.batch.id": messageBatchID }
           })
@@ -41100,7 +41146,7 @@ var init_batches = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.messages.batches.cancel", options, {
+          __span: startAPICallSpan(this._client, "anthropic.messages.batches.cancel", options, {
             route: "/v1/messages/batches/{message_batch_id}/cancel",
             attributes: { "anthropic.message.batch.id": messageBatchID }
           })
@@ -41149,7 +41195,7 @@ var init_batches = __esm({
           stream: true,
           __qualifiers: { beta: "true" },
           __binaryResponse: true,
-          __span: startApiCallSpan(this._client, "anthropic.messages.batches.results", options, {
+          __span: startAPICallSpan(this._client, "anthropic.messages.batches.results", options, {
             route: "/v1/messages/batches/{message_batch_id}/results",
             attributes: { "anthropic.message.batch.id": messageBatchID }
           })
@@ -41300,7 +41346,7 @@ function startMessagesStreamSpan(client, body, options) {
   if (!client._tracer)
     return void 0;
   const headers = messagesCreateHeaders(body, options);
-  return startApiCallSpan(client, "anthropic.messages.create", options, messagesCreateSpanSettings(client, { body: transformOutputFormat(body), headers, stream: true }));
+  return startAPICallSpan(client, "anthropic.messages.create", options, messagesCreateSpanSettings(client, { body: transformOutputFormat(body), headers, stream: true }));
 }
 function transformOutputFormat(params) {
   if (!params.output_format) {
@@ -42244,6 +42290,7 @@ var init_BetaMessageStream = __esm({
           const pushQueue = [];
           const readQueue = [];
           let done = false;
+          let pendingError;
           this.on("_rawEvent", (event) => {
             const reader = readQueue.shift();
             if (reader) {
@@ -42268,6 +42315,9 @@ var init_BetaMessageStream = __esm({
           });
           this.on("error", (err2) => {
             done = true;
+            if (!readQueue.length) {
+              pendingError = err2;
+            }
             for (const reader of readQueue) {
               reader.reject(err2);
             }
@@ -42276,6 +42326,11 @@ var init_BetaMessageStream = __esm({
           return {
             next: async () => {
               if (!pushQueue.length) {
+                if (pendingError) {
+                  const error63 = pendingError;
+                  pendingError = void 0;
+                  throw error63;
+                }
                 if (done) {
                   return { value: void 0, done: true };
                 }
@@ -42427,7 +42482,7 @@ var init_api_keys = __esm({
         return this._client.get(path`/v1/organizations/api_keys/${apiKeyID}`, {
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.api_keys.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.api_keys.retrieve", options, {
             route: "/v1/organizations/api_keys/{api_key_id}",
             attributes: { "anthropic.organization.api_key.id": apiKeyID }
           })
@@ -42455,7 +42510,7 @@ var init_api_keys = __esm({
           body,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.api_keys.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.api_keys.update", options, {
             route: "/v1/organizations/api_keys/{api_key_id}",
             attributes: { "anthropic.organization.api_key.id": apiKeyID }
           })
@@ -42477,9 +42532,43 @@ var init_api_keys = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.api_keys.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.api_keys.list", options, {
             route: "/v1/organizations/api_keys",
-            queryParams: ["after_id", "before_id", "created_by_user_id", "limit", "status", "workspace_id"]
+            queryParams: [
+              "after_id",
+              "before_id",
+              "created_by_user_id",
+              "key_types",
+              "limit",
+              "principal_ids",
+              "status",
+              "workspace_id"
+            ]
+          })
+        });
+      }
+      /**
+       * Only an Admin API key can be deleted. Archive any other API key instead.
+       *
+       * Requires an API key that acts as a user or service account.
+       *
+       * @throws {SandboxEgressRestrictedError}
+       *
+       * @example
+       * ```ts
+       * const betaDeletedAPIKey =
+       *   await client.beta.organization.apiKeys.delete(
+       *     'api_key_id',
+       *   );
+       * ```
+       */
+      delete(apiKeyID, options) {
+        return this._client.delete(path`/v1/organizations/api_keys/${apiKeyID}`, {
+          ...options,
+          __qualifiers: { beta: "true" },
+          __span: startAPICallSpan(this._client, "anthropic.organization.api_keys.delete", options, {
+            route: "/v1/organizations/api_keys/{api_key_id}",
+            attributes: { "anthropic.organization.api_key.id": apiKeyID }
           })
         });
       }
@@ -42518,7 +42607,7 @@ var init_artifacts = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.artifacts.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.artifacts.list", options, {
             route: "/v1/organizations/analytics/artifacts",
             queryParams: ["date", "filter", "group_by", "limit", "page"]
           })
@@ -42560,7 +42649,7 @@ var init_connectors = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.connectors.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.connectors.list", options, {
             route: "/v1/organizations/analytics/connectors",
             queryParams: [
               "date",
@@ -42626,7 +42715,7 @@ var init_cost = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.cost.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.cost.list", options, {
             route: "/v1/organizations/analytics/cost",
             queryParams: [
               "actor_ids",
@@ -42706,7 +42795,7 @@ var init_cost_report = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.cost_report.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.cost_report.list", options, {
             route: "/v1/organizations/analytics/cost_report",
             queryParams: [
               "bucket_width",
@@ -42782,7 +42871,7 @@ var init_plugins = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.plugins.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.plugins.list", options, {
             route: "/v1/organizations/analytics/plugins",
             queryParams: [
               "date",
@@ -42834,7 +42923,7 @@ var init_projects = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.projects.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.projects.list", options, {
             route: "/v1/organizations/analytics/projects",
             queryParams: [
               "date",
@@ -42884,7 +42973,7 @@ var init_skills2 = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.skills.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.skills.list", options, {
             route: "/v1/organizations/analytics/skills",
             queryParams: [
               "date",
@@ -42941,7 +43030,7 @@ var init_summaries = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.summaries.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.summaries.list", options, {
             route: "/v1/organizations/analytics/summaries",
             queryParams: ["ending_date", "filter", "limit", "page", "starting_date"]
           })
@@ -42996,7 +43085,7 @@ var init_usage = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.usage.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.usage.list", options, {
             route: "/v1/organizations/analytics/usage",
             queryParams: [
               "actor_ids",
@@ -43076,7 +43165,7 @@ var init_usage_report = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.usage_report.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.usage_report.list", options, {
             route: "/v1/organizations/analytics/usage_report",
             queryParams: [
               "bucket_width",
@@ -43146,7 +43235,7 @@ var init_user_cost_report = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.user_cost_report.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.user_cost_report.list", options, {
             route: "/v1/organizations/analytics/user_cost_report",
             queryParams: [
               "bucket_width",
@@ -43219,7 +43308,7 @@ var init_user_usage_report = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.user_usage_report.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.user_usage_report.list", options, {
             route: "/v1/organizations/analytics/user_usage_report",
             queryParams: [
               "bucket_width",
@@ -43279,7 +43368,7 @@ var init_users = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.users.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.users.list", options, {
             route: "/v1/organizations/analytics/users",
             queryParams: [
               "date",
@@ -43330,7 +43419,7 @@ var init_projects2 = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.apps.chat.projects.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.apps.chat.projects.list", options, {
             route: "/v1/organizations/analytics/apps/chat/projects",
             queryParams: [
               "date",
@@ -43518,7 +43607,7 @@ var init_values2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.apps.project_tag_keys.values.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.apps.project_tag_keys.values.create", options, {
             route: "/v1/organizations/apps/project_tag_keys/{project_tag_key_id}/values",
             attributes: { "anthropic.organization.app.project_tag_key.id": projectTagKeyID }
           })
@@ -43564,7 +43653,7 @@ var init_values2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.apps.project_tag_keys.values.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.apps.project_tag_keys.values.list", options, {
             route: "/v1/organizations/apps/project_tag_keys/{project_tag_key_id}/values",
             queryParams: ["include_archived", "limit", "page", "prefix"],
             attributes: { "anthropic.organization.app.project_tag_key.id": projectTagKeyID }
@@ -43667,7 +43756,7 @@ var init_project_tag_keys = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.apps.project_tag_keys.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.apps.project_tag_keys.retrieve", options, {
               route: "/v1/organizations/apps/project_tag_keys/{project_tag_key_id}",
               attributes: { "anthropic.organization.app.project_tag_key.id": projectTagKeyID }
             })
@@ -43706,7 +43795,7 @@ var init_project_tag_keys = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.apps.project_tag_keys.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.apps.project_tag_keys.list", options, {
               route: "/v1/organizations/apps/project_tag_keys",
               queryParams: ["include_archived", "limit", "page"]
             })
@@ -43770,7 +43859,7 @@ var init_tags = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.apps.projects.tags.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.apps.projects.tags.retrieve", options, {
             route: "/v1/organizations/apps/projects/{claude_project_id}/tags",
             attributes: { "anthropic.organization.app.project.id": claudeProjectID }
           })
@@ -43829,7 +43918,7 @@ var init_tags = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.apps.projects.tags.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.apps.projects.tags.update", options, {
             route: "/v1/organizations/apps/projects/{claude_project_id}/tags",
             attributes: { "anthropic.organization.app.project.id": claudeProjectID }
           })
@@ -43921,7 +44010,7 @@ var init_compliance_settings = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.compliance_settings.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.compliance_settings.retrieve", options, {
             route: "/v1/organizations/compliance_settings"
           })
         });
@@ -43964,7 +44053,7 @@ var init_compliance_settings = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.compliance_settings.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.compliance_settings.update", options, {
             route: "/v1/organizations/compliance_settings"
           })
         });
@@ -44004,7 +44093,8 @@ var init_connector_request_blocks = __esm({
          *
          * **Accepted credentials:** an Admin API key with the `read:connectors` or
          * `read:org_audit` scope, or a Compliance Access Key with the
-         * `read:compliance_org_data` scope.
+         * `read:compliance_org_data` scope. That scope is accepted only while the
+         * Compliance API is enabled.
          *
          * Every request must include the beta header
          * `anthropic-beta: ce-connectors-2026-09-16`. A request without it returns `404`,
@@ -44031,7 +44121,7 @@ var init_connector_request_blocks = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.connector_request_blocks.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.connector_request_blocks.retrieve", options, {
               route: "/v1/organizations/connector_request_blocks/{directory_connector_id}",
               queryParams: ["organization_id"],
               attributes: { "anthropic.organization.connector_request_block.id": directoryConnectorID }
@@ -44053,7 +44143,8 @@ var init_connector_request_blocks = __esm({
          *
          * **Accepted credentials:** an Admin API key with the `read:connectors` or
          * `read:org_audit` scope, or a Compliance Access Key with the
-         * `read:compliance_org_data` scope.
+         * `read:compliance_org_data` scope. That scope is accepted only while the
+         * Compliance API is enabled.
          *
          * Every request must include the beta header
          * `anthropic-beta: ce-connectors-2026-09-16`. A request without it returns `404`,
@@ -44080,7 +44171,7 @@ var init_connector_request_blocks = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.connector_request_blocks.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.connector_request_blocks.list", options, {
               route: "/v1/organizations/connector_request_blocks",
               queryParams: ["limit", "organization_id", "page"]
             })
@@ -44123,7 +44214,7 @@ var init_connector_request_blocks = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.connector_request_blocks.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.connector_request_blocks.delete", options, {
               route: "/v1/organizations/connector_request_blocks/{directory_connector_id}",
               attributes: { "anthropic.organization.connector_request_block.id": directoryConnectorID }
             })
@@ -44180,7 +44271,7 @@ var init_connector_request_blocks = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.connector_request_blocks.set", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.connector_request_blocks.set", options, {
               route: "/v1/organizations/connector_request_blocks/{directory_connector_id}",
               attributes: { "anthropic.organization.connector_request_block.id": directoryConnectorID }
             })
@@ -44226,7 +44317,7 @@ var init_external_keys = __esm({
           body,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.external_keys.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.external_keys.create", options, {
             route: "/v1/organizations/external_keys",
             createdIDAttribute: "anthropic.organization.external_key.id"
           })
@@ -44247,7 +44338,7 @@ var init_external_keys = __esm({
         return this._client.get(path`/v1/organizations/external_keys/${externalKeyID}`, {
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.external_keys.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.external_keys.retrieve", options, {
             route: "/v1/organizations/external_keys/{external_key_id}",
             attributes: { "anthropic.organization.external_key.id": externalKeyID }
           })
@@ -44277,7 +44368,7 @@ var init_external_keys = __esm({
           body,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.external_keys.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.external_keys.update", options, {
             route: "/v1/organizations/external_keys/{external_key_id}",
             attributes: { "anthropic.organization.external_key.id": externalKeyID }
           })
@@ -44302,7 +44393,7 @@ var init_external_keys = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.external_keys.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.external_keys.list", options, {
             route: "/v1/organizations/external_keys",
             queryParams: ["limit", "page"]
           })
@@ -44328,7 +44419,7 @@ var init_external_keys = __esm({
         return this._client.delete(path`/v1/organizations/external_keys/${externalKeyID}`, {
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.external_keys.delete", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.external_keys.delete", options, {
             route: "/v1/organizations/external_keys/{external_key_id}",
             attributes: { "anthropic.organization.external_key.id": externalKeyID }
           })
@@ -44356,7 +44447,7 @@ var init_external_keys = __esm({
         return this._client.post(path`/v1/organizations/external_keys/${externalKeyID}/validate`, {
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.external_keys.validate", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.external_keys.validate", options, {
             route: "/v1/organizations/external_keys/{external_key_id}/validate",
             attributes: { "anthropic.organization.external_key.id": externalKeyID }
           })
@@ -44482,7 +44573,7 @@ var init_external_storage = __esm({
          *     provider_config: {
          *       account_id: '111122223333',
          *       bucket_name: 'acme-safety-retention',
-         *       region: 'us-east-2',
+         *       region: 'us-east-1',
          *       type: 'aws',
          *     },
          *   });
@@ -44498,7 +44589,7 @@ var init_external_storage = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.external_storage.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.external_storage.create", options, {
               route: "/v1/organizations/external_storage",
               createdIDAttribute: "anthropic.organization.external_storage.id"
             })
@@ -44526,7 +44617,7 @@ var init_external_storage = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.external_storage.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.external_storage.retrieve", options, {
               route: "/v1/organizations/external_storage/{external_storage_id}",
               attributes: { "anthropic.organization.external_storage.id": externalStorageID }
             })
@@ -44557,7 +44648,7 @@ var init_external_storage = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.external_storage.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.external_storage.update", options, {
               route: "/v1/organizations/external_storage/{external_storage_id}",
               attributes: { "anthropic.organization.external_storage.id": externalStorageID }
             })
@@ -44584,7 +44675,7 @@ var init_external_storage = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.external_storage.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.external_storage.list", options, {
               route: "/v1/organizations/external_storage",
               queryParams: ["limit", "page", "user_profile_ids"]
             })
@@ -44620,7 +44711,7 @@ var init_external_storage = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.external_storage.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.external_storage.delete", options, {
               route: "/v1/organizations/external_storage/{external_storage_id}",
               attributes: { "anthropic.organization.external_storage.id": externalStorageID }
             })
@@ -44656,7 +44747,7 @@ var init_external_storage = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.external_storage.activate", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.external_storage.activate", options, {
               route: "/v1/organizations/external_storage/{external_storage_id}/activate",
               attributes: { "anthropic.organization.external_storage.id": externalStorageID }
             })
@@ -44722,7 +44813,7 @@ var init_invites = __esm({
           body,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.invites.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.invites.create", options, {
             route: "/v1/organizations/invites",
             createdIDAttribute: "anthropic.organization.invite.id"
           })
@@ -44743,7 +44834,7 @@ var init_invites = __esm({
         return this._client.get(path`/v1/organizations/invites/${inviteID}`, {
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.invites.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.invites.retrieve", options, {
             route: "/v1/organizations/invites/{invite_id}",
             attributes: { "anthropic.organization.invite.id": inviteID }
           })
@@ -44765,7 +44856,7 @@ var init_invites = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.invites.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.invites.list", options, {
             route: "/v1/organizations/invites",
             queryParams: ["after_id", "before_id", "email", "limit", "roles", "statuses"]
           })
@@ -44788,7 +44879,7 @@ var init_invites = __esm({
         return this._client.delete(path`/v1/organizations/invites/${inviteID}`, {
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.invites.delete", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.invites.delete", options, {
             route: "/v1/organizations/invites/{invite_id}",
             attributes: { "anthropic.organization.invite.id": inviteID }
           })
@@ -44901,7 +44992,7 @@ var init_ip_allowlist = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.ip_allowlist.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.ip_allowlist.retrieve", options, {
               route: "/v1/organizations/ip_allowlist"
             })
           });
@@ -44978,7 +45069,7 @@ var init_ip_allowlist = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.ip_allowlist.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.ip_allowlist.update", options, {
               route: "/v1/organizations/ip_allowlist"
             })
           });
@@ -45014,14 +45105,18 @@ var init_plugin_marketplaces = __esm({
        *
        * **Accepted credentials:** an Admin API key with the `read:plugins` or
        * `read:org_audit` scope, or a Compliance Access Key with the
-       * `read:compliance_org_data` scope.
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
        *
-       * Every request must include the beta header
-       * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-       * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-       * available to Claude Enterprise organizations only. It is not available to Claude
-       * Platform (Claude Console) organizations, or to organizations with HIPAA
-       * readiness enabled.
+       * **Rate limit:** 300 requests per minute for the organization the key was created
+       * in (the parent organization, if the key has no organization of its own), shared
+       * by all Plugins API `GET` and validation requests.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
        *
        * @example
        * ```ts
@@ -45037,11 +45132,11 @@ var init_plugin_marketplaces = __esm({
           query,
           ...options,
           headers: buildHeaders([
-            { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+            { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.plugin_marketplaces.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugin_marketplaces.retrieve", options, {
             route: "/v1/organizations/plugin_marketplaces/{marketplace_id}",
             queryParams: ["organization_id"],
             attributes: { "anthropic.organization.plugin_marketplace.id": marketplaceID }
@@ -45058,12 +45153,14 @@ var init_plugin_marketplaces = __esm({
        *
        * **Accepted credentials:** an Admin API key with the `write:plugins` scope.
        *
-       * Every request must include the beta header
-       * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-       * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-       * available to Claude Enterprise organizations only. It is not available to Claude
-       * Platform (Claude Console) organizations, or to organizations with HIPAA
-       * readiness enabled.
+       * **Rate limit:** 60 requests per minute per organization, shared by all Plugins
+       * API requests that create, change, or delete something.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
        *
        * @throws {SandboxEgressRestrictedError}
        *
@@ -45082,11 +45179,11 @@ var init_plugin_marketplaces = __esm({
           body,
           ...options,
           headers: buildHeaders([
-            { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+            { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.plugin_marketplaces.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugin_marketplaces.update", options, {
             route: "/v1/organizations/plugin_marketplaces/{marketplace_id}",
             attributes: { "anthropic.organization.plugin_marketplace.id": marketplaceID }
           })
@@ -45104,14 +45201,18 @@ var init_plugin_marketplaces = __esm({
        *
        * **Accepted credentials:** an Admin API key with the `read:plugins` or
        * `read:org_audit` scope, or a Compliance Access Key with the
-       * `read:compliance_org_data` scope.
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
        *
-       * Every request must include the beta header
-       * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-       * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-       * available to Claude Enterprise organizations only. It is not available to Claude
-       * Platform (Claude Console) organizations, or to organizations with HIPAA
-       * readiness enabled.
+       * **Rate limit:** 300 requests per minute for the organization the key was created
+       * in (the parent organization, if the key has no organization of its own), shared
+       * by all Plugins API `GET` and validation requests.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
        *
        * @example
        * ```ts
@@ -45127,11 +45228,11 @@ var init_plugin_marketplaces = __esm({
           query,
           ...options,
           headers: buildHeaders([
-            { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+            { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.plugin_marketplaces.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugin_marketplaces.list", options, {
             route: "/v1/organizations/plugin_marketplaces",
             queryParams: ["limit", "organization_id", "owner_type", "page", "source"]
           })
@@ -45162,14 +45263,17 @@ var init_plugin_marketplaces = __esm({
        * `write:plugins` scope; `read:org_audit` and `read:compliance_org_data` do not
        * grant it.
        *
-       * Every request must include the beta header
-       * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-       * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-       * available to Claude Enterprise organizations only. It is not available to Claude
-       * Platform (Claude Console) organizations, or to organizations with HIPAA
-       * readiness enabled.
+       * **Rate limit:** 10 requests per minute per organization, shared by both
+       * validation endpoints. Each request also counts toward the 300 per minute that
+       * Plugins API `GET` requests share.
        *
-       * @throws {BetaUnsupportedCharsetError}
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
+       *
+       * @throws {UnsupportedCharsetError}
        * @throws {SandboxEgressRestrictedError}
        *
        * @example
@@ -45186,11 +45290,11 @@ var init_plugin_marketplaces = __esm({
           body,
           ...options,
           headers: buildHeaders([
-            { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+            { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.plugin_marketplaces.validate_archive", options, { route: "/v1/organizations/plugin_marketplaces/validate_archive" })
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugin_marketplaces.validate_archive", options, { route: "/v1/organizations/plugin_marketplaces/validate_archive" })
         }, this._client));
       }
       /**
@@ -45219,12 +45323,15 @@ var init_plugin_marketplaces = __esm({
        * `write:plugins` scope; `read:org_audit` and `read:compliance_org_data` do not
        * grant it.
        *
-       * Every request must include the beta header
-       * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-       * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-       * available to Claude Enterprise organizations only. It is not available to Claude
-       * Platform (Claude Console) organizations, or to organizations with HIPAA
-       * readiness enabled.
+       * **Rate limit:** 10 requests per minute per organization, shared by both
+       * validation endpoints. Each request also counts toward the 300 per minute that
+       * Plugins API `GET` requests share.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
        *
        * @throws {SandboxEgressRestrictedError}
        *
@@ -45245,11 +45352,11 @@ var init_plugin_marketplaces = __esm({
           body,
           ...options,
           headers: buildHeaders([
-            { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+            { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.plugin_marketplaces.validate_repository", options, { route: "/v1/organizations/plugin_marketplaces/validate_repository" })
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugin_marketplaces.validate_repository", options, { route: "/v1/organizations/plugin_marketplaces/validate_repository" })
         });
       }
     };
@@ -45287,7 +45394,7 @@ var init_rate_limits = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.rate_limits.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.rate_limits.list", options, {
             route: "/v1/organizations/rate_limits",
             queryParams: ["group_type", "limit", "model", "page"]
           })
@@ -45358,7 +45465,7 @@ var init_users2 = __esm({
           return this._client.get(path`/v1/organizations/users/${userID}`, {
             ...options,
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.users.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.users.retrieve", options, {
               route: "/v1/organizations/users/{user_id}",
               attributes: { "anthropic.organization.user.id": userID }
             })
@@ -45382,7 +45489,7 @@ var init_users2 = __esm({
             body,
             ...options,
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.users.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.users.update", options, {
               route: "/v1/organizations/users/{user_id}",
               attributes: { "anthropic.organization.user.id": userID }
             })
@@ -45404,7 +45511,7 @@ var init_users2 = __esm({
             query,
             ...options,
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.users.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.users.list", options, {
               route: "/v1/organizations/users",
               queryParams: ["after_id", "before_id", "email", "limit", "roles"]
             })
@@ -45429,7 +45536,7 @@ var init_users2 = __esm({
           return this._client.delete(path`/v1/organizations/users/${userID}`, {
             ...options,
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.users.remove", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.users.remove", options, {
               route: "/v1/organizations/users/{user_id}",
               attributes: { "anthropic.organization.user.id": userID }
             })
@@ -45486,7 +45593,7 @@ var init_users2 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.users.sign_out", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.users.sign_out", options, {
               route: "/v1/organizations/users/{user_id}/sign_out",
               attributes: { "anthropic.organization.user.id": userID }
             })
@@ -45554,7 +45661,7 @@ var init_webhooks2 = __esm({
           ]),
           __qualifiers: { beta: "true" },
           __sensitiveProperties: [["signing_secret"], ["url"]],
-          __span: startApiCallSpan(this._client, "anthropic.organization.webhooks.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.webhooks.create", options, {
             route: "/v1/organizations/webhooks",
             createdIDAttribute: "anthropic.organization.webhook.id"
           })
@@ -45588,7 +45695,7 @@ var init_webhooks2 = __esm({
           ]),
           __qualifiers: { beta: "true" },
           __sensitiveProperties: [["url"]],
-          __span: startApiCallSpan(this._client, "anthropic.organization.webhooks.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.webhooks.retrieve", options, {
             route: "/v1/organizations/webhooks/{webhook_endpoint_id}",
             attributes: { "anthropic.organization.webhook.id": webhookEndpointID }
           })
@@ -45624,7 +45731,7 @@ var init_webhooks2 = __esm({
           ]),
           __qualifiers: { beta: "true" },
           __sensitiveProperties: [["url"]],
-          __span: startApiCallSpan(this._client, "anthropic.organization.webhooks.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.webhooks.update", options, {
             route: "/v1/organizations/webhooks/{webhook_endpoint_id}",
             attributes: { "anthropic.organization.webhook.id": webhookEndpointID }
           })
@@ -45663,7 +45770,7 @@ var init_webhooks2 = __esm({
           ]),
           __qualifiers: { beta: "true" },
           __sensitiveProperties: [["data", "url"]],
-          __span: startApiCallSpan(this._client, "anthropic.organization.webhooks.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.webhooks.list", options, {
             route: "/v1/organizations/webhooks",
             queryParams: ["after_id", "before_id", "limit", "order"]
           })
@@ -45698,7 +45805,7 @@ var init_webhooks2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.webhooks.delete", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.webhooks.delete", options, {
             route: "/v1/organizations/webhooks/{webhook_endpoint_id}",
             attributes: { "anthropic.organization.webhook.id": webhookEndpointID }
           })
@@ -45735,7 +45842,7 @@ var init_webhooks2 = __esm({
           ]),
           __qualifiers: { beta: "true" },
           __sensitiveProperties: [["signing_secret"]],
-          __span: startApiCallSpan(this._client, "anthropic.organization.webhooks.regenerate_signing_secret", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.webhooks.regenerate_signing_secret", options, {
             route: "/v1/organizations/webhooks/{webhook_endpoint_id}/regenerate_signing_secret",
             attributes: { "anthropic.organization.webhook.id": webhookEndpointID }
           })
@@ -45781,7 +45888,7 @@ var init_configuration = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_code.managed_settings.configuration.retrieve", options, { route: "/v1/organizations/claude_code/managed_settings/configuration" })
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_code.managed_settings.configuration.retrieve", options, { route: "/v1/organizations/claude_code/managed_settings/configuration" })
         });
       }
       /**
@@ -45840,7 +45947,7 @@ var init_configuration = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_code.managed_settings.configuration.update", options, { route: "/v1/organizations/claude_code/managed_settings/configuration" })
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_code.managed_settings.configuration.update", options, { route: "/v1/organizations/claude_code/managed_settings/configuration" })
         });
       }
     };
@@ -45886,7 +45993,7 @@ var init_rbac_group_default = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_code.managed_settings.rbac_group_default.retrieve", options, { route: "/v1/organizations/claude_code/managed_settings/rbac_group_default" })
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_code.managed_settings.rbac_group_default.retrieve", options, { route: "/v1/organizations/claude_code/managed_settings/rbac_group_default" })
         });
       }
       /**
@@ -45929,7 +46036,7 @@ var init_rbac_group_default = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_code.managed_settings.rbac_group_default.update", options, { route: "/v1/organizations/claude_code/managed_settings/rbac_group_default" })
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_code.managed_settings.rbac_group_default.update", options, { route: "/v1/organizations/claude_code/managed_settings/rbac_group_default" })
         });
       }
     };
@@ -45979,7 +46086,7 @@ var init_rbac_groups = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_code.managed_settings.rbac_groups.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_code.managed_settings.rbac_groups.retrieve", options, {
             route: "/v1/organizations/claude_code/managed_settings/rbac_groups/{rbac_group_id}",
             attributes: { "anthropic.organization.claude_code.managed_setting.rbac_group.id": rbacGroupID }
           })
@@ -46021,7 +46128,7 @@ var init_rbac_groups = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_code.managed_settings.rbac_groups.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_code.managed_settings.rbac_groups.list", options, {
             route: "/v1/organizations/claude_code/managed_settings/rbac_groups",
             queryParams: ["limit", "page"]
           })
@@ -46068,7 +46175,7 @@ var init_rbac_groups = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_code.managed_settings.rbac_groups.delete", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_code.managed_settings.rbac_groups.delete", options, {
             route: "/v1/organizations/claude_code/managed_settings/rbac_groups/{rbac_group_id}",
             attributes: { "anthropic.organization.claude_code.managed_setting.rbac_group.id": rbacGroupID }
           })
@@ -46127,7 +46234,7 @@ var init_rbac_groups = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_code.managed_settings.rbac_groups.set", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_code.managed_settings.rbac_groups.set", options, {
             route: "/v1/organizations/claude_code/managed_settings/rbac_groups/{rbac_group_id}",
             attributes: { "anthropic.organization.claude_code.managed_setting.rbac_group.id": rbacGroupID }
           })
@@ -46284,7 +46391,7 @@ var init_slack_channels = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.slack_channels.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.slack_channels.create", options, {
             route: "/v1/organizations/claude_tag/slack_channels",
             createdIDAttribute: "anthropic.organization.claude_tag.slack_channel.id"
           })
@@ -46323,7 +46430,7 @@ var init_slack_channels = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.slack_channels.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.slack_channels.retrieve", options, {
             route: "/v1/organizations/claude_tag/slack_channels/{id}",
             queryParams: ["include_inherited"],
             attributes: { "anthropic.organization.claude_tag.slack_channel.id": id }
@@ -46363,7 +46470,7 @@ var init_slack_channels = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.slack_channels.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.slack_channels.update", options, {
             route: "/v1/organizations/claude_tag/slack_channels/{id}",
             attributes: { "anthropic.organization.claude_tag.slack_channel.id": id }
           })
@@ -46406,7 +46513,7 @@ var init_slack_channels = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.slack_channels.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.slack_channels.list", options, {
             route: "/v1/organizations/claude_tag/slack_channels",
             queryParams: ["include_inherited", "limit", "page", "slack_channel_id", "slack_workspace_id"]
           })
@@ -46451,7 +46558,7 @@ var init_slack_channels = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.slack_channels.delete", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.slack_channels.delete", options, {
             route: "/v1/organizations/claude_tag/slack_channels/{id}",
             attributes: { "anthropic.organization.claude_tag.slack_channel.id": id }
           })
@@ -46503,7 +46610,7 @@ var init_slack_workspaces = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.slack_workspaces.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.slack_workspaces.retrieve", options, {
             route: "/v1/organizations/claude_tag/slack_workspaces/{id}",
             queryParams: ["include_inherited"],
             attributes: { "anthropic.organization.claude_tag.slack_workspace.id": id }
@@ -46547,7 +46654,7 @@ var init_slack_workspaces = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.slack_workspaces.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.slack_workspaces.update", options, {
             route: "/v1/organizations/claude_tag/slack_workspaces/{id}",
             attributes: { "anthropic.organization.claude_tag.slack_workspace.id": id }
           })
@@ -46586,7 +46693,7 @@ var init_slack_workspaces = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.slack_workspaces.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.slack_workspaces.list", options, {
             route: "/v1/organizations/claude_tag/slack_workspaces",
             queryParams: ["include_inherited", "limit", "page", "slack_workspace_id"]
           })
@@ -46630,7 +46737,7 @@ var init_plugins2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.bundles.plugins.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.bundles.plugins.retrieve", options, {
             route: "/v1/organizations/claude_tag/bundles/{bundle_id}/plugins",
             attributes: { "anthropic.organization.claude_tag.bundle.id": bundleID }
           })
@@ -46675,7 +46782,7 @@ var init_plugins2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.bundles.plugins.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.bundles.plugins.update", options, {
             route: "/v1/organizations/claude_tag/bundles/{bundle_id}/plugins",
             attributes: { "anthropic.organization.claude_tag.bundle.id": bundleID }
           })
@@ -46695,10 +46802,9 @@ var init_repositories = __esm({
     init_path();
     Repositories = class extends APIResource {
       /**
-       * Get the GitHub repositories a Bundle grants Claude read and write access to, by
-       * their current names. Read-only access, access to a personal account's
-       * repositories, and access that Claude's GitHub App cannot use now are not
-       * returned.
+       * Get the GitHub repositories a Bundle grants Claude write access or read-only
+       * access to, by their current names. Access to a personal account's repositories
+       * and access that Claude's GitHub App cannot use now are not returned.
        *
        * @throws {BetaAPIKeyScopeMissingError}
        * @throws {BetaClaudeTagWritesNotEnabledError}
@@ -46722,20 +46828,21 @@ var init_repositories = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.bundles.repositories.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.bundles.repositories.retrieve", options, {
             route: "/v1/organizations/claude_tag/bundles/{bundle_id}/repositories",
             attributes: { "anthropic.organization.claude_tag.bundle.id": bundleID }
           })
         });
       }
       /**
-       * Replace the GitHub repositories a Bundle grants Claude read and write access to.
-       * `repositories` left out changes nothing, and null or an empty list clears them.
-       * An entry the Bundle does not hold must be available to the organization. Access
-       * that a read does not return is left as it is, except that adding `owner/*`
-       * removes access to a repository that Claude's GitHub App no longer reaches in
-       * that GitHub organization. The later of two updates wins. Some Bundles are
-       * managed in claude.ai, and an update of one returns 400.
+       * Replace the GitHub repositories a Bundle grants Claude write access or read-only
+       * access to. A list left out is unchanged, and null or an empty list clears it. To
+       * move a repository from one list to the other, send both lists. An entry the list
+       * does not hold must be available to the organization. Access that a read does not
+       * return is left as it is, except that adding `owner/*` removes access to a
+       * repository that Claude's GitHub App no longer reaches in that GitHub
+       * organization. The later of two updates wins. Some Bundles are managed in
+       * claude.ai, and an update of one returns 400.
        *
        * @throws {BetaBundleAttachmentNotSupportedError}
        * @throws {BetaBundleOnCallError}
@@ -46745,6 +46852,7 @@ var init_repositories = __esm({
        * @throws {BetaRepositoryNotAvailableError}
        * @throws {BetaRepositoryReadOnlyError}
        * @throws {BetaRepositoryRenamedError}
+       * @throws {BetaRepositoryWritableError}
        * @throws {BetaAPIKeyScopeMissingError}
        * @throws {BetaClaudeTagWritesNotEnabledError}
        * @throws {BetaComplianceConfigurationRestrictedError}
@@ -46757,7 +46865,10 @@ var init_repositories = __esm({
        * const betaClaudeTagBundleRepositories =
        *   await client.beta.organization.claudeTag.bundles.repositories.update(
        *     'capp_011CZkZjLP1cWxj5EtMmdgbq',
-       *     { repositories: ['acme/api', 'acme-labs/*'] },
+       *     {
+       *       read_only_repositories: ['acme/docs'],
+       *       repositories: ['acme/api', 'acme-labs/*'],
+       *     },
        *   );
        * ```
        */
@@ -46771,7 +46882,7 @@ var init_repositories = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.bundles.repositories.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.bundles.repositories.update", options, {
             route: "/v1/organizations/claude_tag/bundles/{bundle_id}/repositories",
             attributes: { "anthropic.organization.claude_tag.bundle.id": bundleID }
           })
@@ -46827,7 +46938,7 @@ var init_targets = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.bundles.targets.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.bundles.targets.create", options, {
             route: "/v1/organizations/claude_tag/bundles/{bundle_id}/targets",
             attributes: { "anthropic.organization.claude_tag.bundle.id": bundleID },
             createdIDAttribute: "anthropic.organization.claude_tag.bundle.target.id"
@@ -46861,7 +46972,7 @@ var init_targets = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.bundles.targets.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.bundles.targets.retrieve", options, {
             route: "/v1/organizations/claude_tag/bundles/{bundle_id}/targets/{target_id}",
             attributes: {
               "anthropic.organization.claude_tag.bundle.id": bundle_id,
@@ -46900,7 +47011,7 @@ var init_targets = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.bundles.targets.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.bundles.targets.list", options, {
             route: "/v1/organizations/claude_tag/bundles/{bundle_id}/targets",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.organization.claude_tag.bundle.id": bundleID }
@@ -46934,7 +47045,7 @@ var init_targets = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.bundles.targets.delete", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.bundles.targets.delete", options, {
             route: "/v1/organizations/claude_tag/bundles/{bundle_id}/targets/{target_id}",
             attributes: {
               "anthropic.organization.claude_tag.bundle.id": bundle_id,
@@ -46996,7 +47107,7 @@ var init_bundles = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.bundles.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.bundles.retrieve", options, {
               route: "/v1/organizations/claude_tag/bundles/{bundle_id}",
               attributes: { "anthropic.organization.claude_tag.bundle.id": bundleID }
             })
@@ -47036,7 +47147,7 @@ var init_bundles = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.bundles.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.bundles.update", options, {
               route: "/v1/organizations/claude_tag/bundles/{bundle_id}",
               attributes: { "anthropic.organization.claude_tag.bundle.id": bundleID }
             })
@@ -47069,7 +47180,7 @@ var init_bundles = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.claude_tag.bundles.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.claude_tag.bundles.list", options, {
               route: "/v1/organizations/claude_tag/bundles",
               queryParams: ["limit", "page"]
             })
@@ -47085,7 +47196,7 @@ var init_bundles = __esm({
 });
 
 // node_modules/@anthropic-ai/sdk/resources/beta/organization/claude-tag/claude-tag.mjs
-var BetaBundleAttachmentNotSupportedError, BetaBundleOnCallError, BetaPluginLimitExceededError, BetaPluginNotAvailableError, BetaRepositoryLimitExceededError, BetaRepositoryNotAvailableError, BetaRepositoryReadOnlyError, BetaRepositoryRenamedError, BetaSlackChannelSetUpSettingsRefusedError, BetaAPIKeyScopeMissingError, BetaClaudeTagWritesNotEnabledError, BetaComplianceConfigurationRestrictedError, BetaOrganizationLevelScopedAPIKeyRequiredError, BetaSlackChannelSetUpEnvironmentNotFoundError, BetaSlackChannelSetUpSettingsConflictError, ClaudeTag;
+var BetaBundleAttachmentNotSupportedError, BetaBundleOnCallError, BetaPluginLimitExceededError, BetaPluginNotAvailableError, BetaRepositoryLimitExceededError, BetaRepositoryNotAvailableError, BetaRepositoryReadOnlyError, BetaRepositoryRenamedError, BetaRepositoryWritableError, BetaSlackChannelSetUpSettingsRefusedError, BetaAPIKeyScopeMissingError, BetaClaudeTagWritesNotEnabledError, BetaComplianceConfigurationRestrictedError, BetaOrganizationLevelScopedAPIKeyRequiredError, BetaSlackChannelSetUpEnvironmentNotFoundError, BetaSlackChannelSetUpSettingsConflictError, ClaudeTag;
 var init_claude_tag = __esm({
   "node_modules/@anthropic-ai/sdk/resources/beta/organization/claude-tag/claude-tag.mjs"() {
     init_resource();
@@ -47143,6 +47254,12 @@ var init_claude_tag = __esm({
       }
       BetaRepositoryRenamedError2._errorName = "BetaRepositoryRenamedError";
       return BetaRepositoryRenamedError2;
+    })();
+    BetaRepositoryWritableError = /* @__PURE__ */ (() => {
+      class BetaRepositoryWritableError2 extends BadRequestError {
+      }
+      BetaRepositoryWritableError2._errorName = "BetaRepositoryWritableError";
+      return BetaRepositoryWritableError2;
     })();
     BetaSlackChannelSetUpSettingsRefusedError = /* @__PURE__ */ (() => {
       class BetaSlackChannelSetUpSettingsRefusedError2 extends BadRequestError {
@@ -47203,6 +47320,7 @@ var init_claude_tag = __esm({
       ClaudeTag2.BetaRepositoryNotAvailableError = BetaRepositoryNotAvailableError;
       ClaudeTag2.BetaRepositoryReadOnlyError = BetaRepositoryReadOnlyError;
       ClaudeTag2.BetaRepositoryRenamedError = BetaRepositoryRenamedError;
+      ClaudeTag2.BetaRepositoryWritableError = BetaRepositoryWritableError;
       ClaudeTag2.BetaSlackChannelSetUpSettingsRefusedError = BetaSlackChannelSetUpSettingsRefusedError;
       ClaudeTag2.BetaAPIKeyScopeMissingError = BetaAPIKeyScopeMissingError;
       ClaudeTag2.BetaClaudeTagWritesNotEnabledError = BetaClaudeTagWritesNotEnabledError;
@@ -47240,7 +47358,8 @@ var init_requesters = __esm({
        *
        * **Accepted credentials:** an Admin API key with the `read:connectors` or
        * `read:org_audit` scope, or a Compliance Access Key with the
-       * `read:compliance_org_data` scope.
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
        *
        * Every request must include the beta header
        * `anthropic-beta: ce-connectors-2026-09-16`. A request without it returns `404`,
@@ -47271,7 +47390,7 @@ var init_requesters = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.connector_requests.requesters.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.connector_requests.requesters.list", options, {
             route: "/v1/organizations/connector_requests/{directory_connector_id}/requesters",
             queryParams: ["actor_ids", "limit", "organization_id", "page", "resolution_ids", "status"],
             attributes: { "anthropic.organization.connector_request.id": directoryConnectorID }
@@ -47326,7 +47445,8 @@ var init_connector_requests = __esm({
          *
          * **Accepted credentials:** an Admin API key with the `read:connectors` or
          * `read:org_audit` scope, or a Compliance Access Key with the
-         * `read:compliance_org_data` scope.
+         * `read:compliance_org_data` scope. That scope is accepted only while the
+         * Compliance API is enabled.
          *
          * Every request must include the beta header
          * `anthropic-beta: ce-connectors-2026-09-16`. A request without it returns `404`,
@@ -47355,7 +47475,7 @@ var init_connector_requests = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.connector_requests.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.connector_requests.retrieve", options, {
               route: "/v1/organizations/connector_requests/{directory_connector_id}",
               queryParams: ["organization_id"],
               attributes: { "anthropic.organization.connector_request.id": directoryConnectorID }
@@ -47383,7 +47503,8 @@ var init_connector_requests = __esm({
          *
          * **Accepted credentials:** an Admin API key with the `read:connectors` or
          * `read:org_audit` scope, or a Compliance Access Key with the
-         * `read:compliance_org_data` scope.
+         * `read:compliance_org_data` scope. That scope is accepted only while the
+         * Compliance API is enabled.
          *
          * Every request must include the beta header
          * `anthropic-beta: ce-connectors-2026-09-16`. A request without it returns `404`,
@@ -47412,7 +47533,7 @@ var init_connector_requests = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.connector_requests.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.connector_requests.list", options, {
               route: "/v1/organizations/connector_requests",
               queryParams: ["actor_ids", "directory_connector_ids", "limit", "organization_id", "page", "status"]
             })
@@ -47495,7 +47616,7 @@ var init_connector_requests = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.connector_requests.approve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.connector_requests.approve", options, {
               route: "/v1/organizations/connector_requests/{directory_connector_id}/approve",
               attributes: { "anthropic.organization.connector_request.id": directoryConnectorID }
             })
@@ -47553,7 +47674,7 @@ var init_connector_requests = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.connector_requests.deny", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.connector_requests.deny", options, {
               route: "/v1/organizations/connector_requests/{directory_connector_id}/deny",
               attributes: { "anthropic.organization.connector_request.id": directoryConnectorID }
             })
@@ -47599,7 +47720,8 @@ var init_rbac_roles = __esm({
        *
        * **Accepted credentials:** an Admin API key with the `read:connectors` or
        * `read:org_audit` scope, or a Compliance Access Key with the
-       * `read:compliance_org_data` scope.
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
        *
        * Every request must include the beta header
        * `anthropic-beta: ce-connectors-2026-09-16`. A request without it returns `404`,
@@ -47628,7 +47750,7 @@ var init_rbac_roles = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.connectors.rbac_roles.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.connectors.rbac_roles.list", options, {
             route: "/v1/organizations/connectors/{connector_id}/rbac_roles",
             queryParams: ["limit", "organization_id", "page"],
             attributes: { "anthropic.organization.connector.id": connectorID }
@@ -47688,7 +47810,8 @@ var init_connectors2 = __esm({
          *
          * **Accepted credentials:** an Admin API key with the `read:connectors` or
          * `read:org_audit` scope, or a Compliance Access Key with the
-         * `read:compliance_org_data` scope.
+         * `read:compliance_org_data` scope. That scope is accepted only while the
+         * Compliance API is enabled.
          *
          * Every request must include the beta header
          * `anthropic-beta: ce-connectors-2026-09-16`. A request without it returns `404`,
@@ -47715,7 +47838,7 @@ var init_connectors2 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.connectors.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.connectors.retrieve", options, {
               route: "/v1/organizations/connectors/{connector_id}",
               queryParams: ["organization_id"],
               attributes: { "anthropic.organization.connector.id": connectorID }
@@ -47735,7 +47858,8 @@ var init_connectors2 = __esm({
          *
          * **Accepted credentials:** an Admin API key with the `read:connectors` or
          * `read:org_audit` scope, or a Compliance Access Key with the
-         * `read:compliance_org_data` scope.
+         * `read:compliance_org_data` scope. That scope is accepted only while the
+         * Compliance API is enabled.
          *
          * Every request must include the beta header
          * `anthropic-beta: ce-connectors-2026-09-16`. A request without it returns `404`,
@@ -47764,7 +47888,7 @@ var init_connectors2 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.connectors.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.connectors.list", options, {
               route: "/v1/organizations/connectors",
               queryParams: [
                 "created_at[gt]",
@@ -47842,7 +47966,7 @@ var init_issuers = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.issuers.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.issuers.create", options, {
             route: "/v1/organizations/federation_issuers",
             createdIDAttribute: "anthropic.organization.federation_issuer.id"
           })
@@ -47873,7 +47997,7 @@ var init_issuers = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.issuers.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.issuers.retrieve", options, {
             route: "/v1/organizations/federation_issuers/{federation_issuer_id}",
             attributes: { "anthropic.organization.federation_issuer.id": federationIssuerID }
           })
@@ -47914,7 +48038,7 @@ var init_issuers = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.issuers.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.issuers.update", options, {
             route: "/v1/organizations/federation_issuers/{federation_issuer_id}",
             attributes: { "anthropic.organization.federation_issuer.id": federationIssuerID }
           })
@@ -47948,7 +48072,7 @@ var init_issuers = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.issuers.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.issuers.list", options, {
             route: "/v1/organizations/federation_issuers",
             queryParams: ["include_archived", "limit", "page"]
           })
@@ -47986,7 +48110,7 @@ var init_issuers = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.issuers.archive", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.issuers.archive", options, {
             route: "/v1/organizations/federation_issuers/{federation_issuer_id}/archive",
             attributes: { "anthropic.organization.federation_issuer.id": federationIssuerID }
           })
@@ -48040,7 +48164,7 @@ var init_workspaces = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.workspaces.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.workspaces.list", options, {
             route: "/v1/organizations/federation_rules/{federation_rule_id}/workspaces",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.organization.federation_rule.id": federationRuleID }
@@ -48084,7 +48208,7 @@ var init_workspaces = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.workspaces.add", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.workspaces.add", options, {
             route: "/v1/organizations/federation_rules/{federation_rule_id}/workspaces",
             attributes: { "anthropic.organization.federation_rule.id": federationRuleID },
             createdIDAttribute: "anthropic.organization.federation_rule.workspace.id",
@@ -48124,7 +48248,7 @@ var init_workspaces = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.workspaces.remove", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.workspaces.remove", options, {
             route: "/v1/organizations/federation_rules/{federation_rule_id}/workspaces/{workspace_id}",
             attributes: {
               "anthropic.organization.federation_rule.id": federation_rule_id,
@@ -48202,7 +48326,7 @@ var init_rules = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.create", options, {
               route: "/v1/organizations/federation_rules",
               createdIDAttribute: "anthropic.organization.federation_rule.id"
             })
@@ -48233,7 +48357,7 @@ var init_rules = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.retrieve", options, {
               route: "/v1/organizations/federation_rules/{federation_rule_id}",
               attributes: { "anthropic.organization.federation_rule.id": federationRuleID }
             })
@@ -48283,7 +48407,7 @@ var init_rules = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.update", options, {
               route: "/v1/organizations/federation_rules/{federation_rule_id}",
               attributes: { "anthropic.organization.federation_rule.id": federationRuleID }
             })
@@ -48318,7 +48442,7 @@ var init_rules = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.list", options, {
               route: "/v1/organizations/federation_rules",
               queryParams: ["include_archived", "issuer_id", "limit", "page"]
             })
@@ -48358,7 +48482,7 @@ var init_rules = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.archive", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.archive", options, {
               route: "/v1/organizations/federation_rules/{federation_rule_id}/archive",
               attributes: { "anthropic.organization.federation_rule.id": federationRuleID }
             })
@@ -48406,6 +48530,65 @@ var init_installation_settings = __esm({
     init_path();
     InstallationSettings = class extends APIResource {
       /**
+       * Set or change an organization-owned Plugin's installation setting for the whole
+       * organization or for one RBAC Group.
+       *
+       * Writing the value a target already holds of its own changes nothing.
+       *
+       * A member-owned Plugin has shares instead of installation settings, so this path
+       * returns 404 for one.
+       *
+       * Send a Plugin's installation-setting writes one at a time. If several writes for
+       * the same Plugin arrive at the same time, the server handles them one after
+       * another and can answer some of them with `503` instead of applying them. That
+       * `503` carries `x-should-retry: true`, and the write is safe to repeat: wait a
+       * second or two, then send it again.
+       *
+       * **Accepted credentials:** an Admin API key with the `write:plugins` scope.
+       *
+       * **Rate limit:** 60 requests per minute per organization, shared by all Plugins
+       * API requests that create, change, or delete something.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
+       *
+       * @throws {SandboxEgressRestrictedError}
+       *
+       * @example
+       * ```ts
+       * const betaPluginInstallationSetting =
+       *   await client.beta.organization.plugins.installationSettings.update(
+       *     'target',
+       *     {
+       *       plugin_id: 'plugin_id',
+       *       installation_preference: 'required',
+       *     },
+       *   );
+       * ```
+       */
+      update(target, params, options) {
+        const { plugin_id, betas, ...body } = params;
+        return this._client.post(path`/v1/organizations/plugins/${plugin_id}/installation_settings/${target}`, {
+          body,
+          ...options,
+          headers: buildHeaders([
+            { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
+            options?.headers
+          ]),
+          __qualifiers: { beta: "true" },
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.installation_settings.update", options, {
+            route: "/v1/organizations/plugins/{plugin_id}/installation_settings/{target}",
+            attributes: {
+              "anthropic.organization.plugin.id": plugin_id,
+              "anthropic.organization.plugin.installation_setting.id": target
+            }
+          })
+        });
+      }
+      /**
        * List an organization-owned Plugin's installation settings, which say which
        * members it is for, most recently created first.
        *
@@ -48415,14 +48598,18 @@ var init_installation_settings = __esm({
        *
        * **Accepted credentials:** an Admin API key with the `read:plugins` or
        * `read:org_audit` scope, or a Compliance Access Key with the
-       * `read:compliance_org_data` scope.
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
        *
-       * Every request must include the beta header
-       * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-       * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-       * available to Claude Enterprise organizations only. It is not available to Claude
-       * Platform (Claude Console) organizations, or to organizations with HIPAA
-       * readiness enabled.
+       * **Rate limit:** 300 requests per minute for the organization the key was created
+       * in (the parent organization, if the key has no organization of its own), shared
+       * by all Plugins API `GET` and validation requests.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
        *
        * @example
        * ```ts
@@ -48440,11 +48627,11 @@ var init_installation_settings = __esm({
           query,
           ...options,
           headers: buildHeaders([
-            { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+            { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.plugins.installation_settings.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.installation_settings.list", options, {
             route: "/v1/organizations/plugins/{plugin_id}/installation_settings",
             queryParams: ["limit", "organization_id", "page", "target_type"],
             attributes: { "anthropic.organization.plugin.id": pluginID }
@@ -48473,12 +48660,14 @@ var init_installation_settings = __esm({
        *
        * **Accepted credentials:** an Admin API key with the `write:plugins` scope.
        *
-       * Every request must include the beta header
-       * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-       * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-       * available to Claude Enterprise organizations only. It is not available to Claude
-       * Platform (Claude Console) organizations, or to organizations with HIPAA
-       * readiness enabled.
+       * **Rate limit:** 60 requests per minute per organization, shared by all Plugins
+       * API requests that create, change, or delete something.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
        *
        * @throws {SandboxEgressRestrictedError}
        *
@@ -48496,68 +48685,11 @@ var init_installation_settings = __esm({
         return this._client.delete(path`/v1/organizations/plugins/${plugin_id}/installation_settings/${target}`, {
           ...options,
           headers: buildHeaders([
-            { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+            { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.plugins.installation_settings.remove", options, {
-            route: "/v1/organizations/plugins/{plugin_id}/installation_settings/{target}",
-            attributes: {
-              "anthropic.organization.plugin.id": plugin_id,
-              "anthropic.organization.plugin.installation_setting.id": target
-            }
-          })
-        });
-      }
-      /**
-       * Set or change an organization-owned Plugin's installation setting for the whole
-       * organization or for one RBAC Group.
-       *
-       * Writing the value a target already holds of its own changes nothing.
-       *
-       * A member-owned Plugin has shares instead of installation settings, so this path
-       * returns 404 for one.
-       *
-       * Send a Plugin's installation-setting writes one at a time. If several writes for
-       * the same Plugin arrive at the same time, the server handles them one after
-       * another and can answer some of them with `503` instead of applying them. That
-       * `503` carries `x-should-retry: true`, and the write is safe to repeat: wait a
-       * second or two, then send it again.
-       *
-       * **Accepted credentials:** an Admin API key with the `write:plugins` scope.
-       *
-       * Every request must include the beta header
-       * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-       * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-       * available to Claude Enterprise organizations only. It is not available to Claude
-       * Platform (Claude Console) organizations, or to organizations with HIPAA
-       * readiness enabled.
-       *
-       * @throws {SandboxEgressRestrictedError}
-       *
-       * @example
-       * ```ts
-       * const betaPluginInstallationSetting =
-       *   await client.beta.organization.plugins.installationSettings.set(
-       *     'target',
-       *     {
-       *       plugin_id: 'plugin_id',
-       *       installation_preference: 'required',
-       *     },
-       *   );
-       * ```
-       */
-      set(target, params, options) {
-        const { plugin_id, betas, ...body } = params;
-        return this._client.post(path`/v1/organizations/plugins/${plugin_id}/installation_settings/${target}`, {
-          body,
-          ...options,
-          headers: buildHeaders([
-            { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
-            options?.headers
-          ]),
-          __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.plugins.installation_settings.set", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.installation_settings.remove", options, {
             route: "/v1/organizations/plugins/{plugin_id}/installation_settings/{target}",
             attributes: {
               "anthropic.organization.plugin.id": plugin_id,
@@ -48591,14 +48723,18 @@ var init_shares = __esm({
        *
        * **Accepted credentials:** an Admin API key with the `read:plugins` or
        * `read:org_audit` scope, or a Compliance Access Key with the
-       * `read:compliance_org_data` scope.
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
        *
-       * Every request must include the beta header
-       * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-       * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-       * available to Claude Enterprise organizations only. It is not available to Claude
-       * Platform (Claude Console) organizations, or to organizations with HIPAA
-       * readiness enabled.
+       * **Rate limit:** 300 requests per minute for the organization the key was created
+       * in (the parent organization, if the key has no organization of its own), shared
+       * by all Plugins API `GET` and validation requests.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
        *
        * @example
        * ```ts
@@ -48616,11 +48752,11 @@ var init_shares = __esm({
           query,
           ...options,
           headers: buildHeaders([
-            { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+            { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.plugins.shares.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.shares.list", options, {
             route: "/v1/organizations/plugins/{plugin_id}/shares",
             queryParams: ["limit", "organization_id", "page", "target_type"],
             attributes: { "anthropic.organization.plugin.id": pluginID }
@@ -48666,19 +48802,21 @@ var init_versions2 = __esm({
        *
        * **Accepted credentials:** an Admin API key with the `write:plugins` scope.
        *
-       * Every request must include the beta header
-       * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-       * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-       * available to Claude Enterprise organizations only. It is not available to Claude
-       * Platform (Claude Console) organizations, or to organizations with HIPAA
-       * readiness enabled.
+       * **Rate limit:** 60 requests per minute per organization, shared by all Plugins
+       * API requests that create, change, or delete something.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
        *
        * @throws {CMEKKeyDisabledError}
        * @throws {CMEKKeyNetworkBlockedError}
-       * @throws {BetaUnsupportedCharsetError}
+       * @throws {UnsupportedCharsetError}
        * @throws {SandboxEgressRestrictedError}
-       * @throws {BetaSkillNameTakenError}
-       * @throws {BetaRegistrationPendingError}
+       * @throws {SkillNameTakenError}
+       * @throws {RegistrationPendingError}
        *
        * @example
        * ```ts
@@ -48695,11 +48833,11 @@ var init_versions2 = __esm({
           body,
           ...options,
           headers: buildHeaders([
-            { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+            { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.plugins.versions.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.versions.create", options, {
             route: "/v1/organizations/plugins/{plugin_id}/versions",
             attributes: { "anthropic.organization.plugin.id": pluginID },
             createdIDAttribute: "anthropic.organization.plugin.version.id"
@@ -48711,14 +48849,18 @@ var init_versions2 = __esm({
        *
        * **Accepted credentials:** an Admin API key with the `read:plugins` or
        * `read:org_audit` scope, or a Compliance Access Key with the
-       * `read:compliance_org_data` scope.
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
        *
-       * Every request must include the beta header
-       * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-       * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-       * available to Claude Enterprise organizations only. It is not available to Claude
-       * Platform (Claude Console) organizations, or to organizations with HIPAA
-       * readiness enabled.
+       * **Rate limit:** 300 requests per minute for the organization the key was created
+       * in (the parent organization, if the key has no organization of its own), shared
+       * by all Plugins API `GET` and validation requests.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
        *
        * @example
        * ```ts
@@ -48735,11 +48877,11 @@ var init_versions2 = __esm({
           query,
           ...options,
           headers: buildHeaders([
-            { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+            { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.plugins.versions.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.versions.retrieve", options, {
             route: "/v1/organizations/plugins/{plugin_id}/versions/{version}",
             queryParams: ["organization_id"],
             attributes: {
@@ -48757,14 +48899,18 @@ var init_versions2 = __esm({
        *
        * **Accepted credentials:** an Admin API key with the `read:plugins` or
        * `read:org_audit` scope, or a Compliance Access Key with the
-       * `read:compliance_org_data` scope.
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
        *
-       * Every request must include the beta header
-       * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-       * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-       * available to Claude Enterprise organizations only. It is not available to Claude
-       * Platform (Claude Console) organizations, or to organizations with HIPAA
-       * readiness enabled.
+       * **Rate limit:** 300 requests per minute for the organization the key was created
+       * in (the parent organization, if the key has no organization of its own), shared
+       * by all Plugins API `GET` and validation requests.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
        *
        * @example
        * ```ts
@@ -48782,11 +48928,11 @@ var init_versions2 = __esm({
           query,
           ...options,
           headers: buildHeaders([
-            { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+            { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.plugins.versions.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.versions.list", options, {
             route: "/v1/organizations/plugins/{plugin_id}/versions",
             queryParams: ["limit", "organization_id", "page"],
             attributes: { "anthropic.organization.plugin.id": pluginID }
@@ -48804,7 +48950,8 @@ var init_versions2 = __esm({
        *
        * **Accepted credentials:** an Admin API key with the `read:plugins` or
        * `read:org_audit` scope, or a Compliance Access Key with the
-       * `read:compliance_org_data` scope.
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
        *
        * Every read scope above (`read:plugins`, `read:org_audit`, and
        * `read:compliance_org_data`) can download the files of plugins in members'
@@ -48819,12 +48966,15 @@ var init_versions2 = __esm({
        * files are served whether or not the download is recorded. Downloads of
        * organization-owned plugins are not recorded.
        *
-       * Every request must include the beta header
-       * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-       * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-       * available to Claude Enterprise organizations only. It is not available to Claude
-       * Platform (Claude Console) organizations, or to organizations with HIPAA
-       * readiness enabled.
+       * **Rate limit:** 300 requests per minute for the organization the key was created
+       * in (the parent organization, if the key has no organization of its own), shared
+       * by all Plugins API `GET` and validation requests.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
        *
        * @throws {CMEKKeyDisabledError}
        * @throws {CMEKKeyNetworkBlockedError}
@@ -48849,14 +48999,14 @@ var init_versions2 = __esm({
           ...options,
           headers: buildHeaders([
             {
-              "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString(),
-              Accept: "application/binary"
+              Accept: "application/binary",
+              ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0
             },
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
           __binaryResponse: true,
-          __span: startApiCallSpan(this._client, "anthropic.organization.plugins.versions.download", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.versions.download", options, {
             route: "/v1/organizations/plugins/{plugin_id}/versions/{version}/content",
             queryParams: ["organization_id"],
             attributes: {
@@ -48871,7 +49021,7 @@ var init_versions2 = __esm({
 });
 
 // node_modules/@anthropic-ai/sdk/resources/beta/organization/plugins/plugins.mjs
-var BetaScanFailedError, BetaPluginNameTakenError, BetaScanPendingError, BetaSkillNameTakenError, BetaRegistrationPendingError, Plugins3;
+var Plugins3;
 var init_plugins3 = __esm({
   "node_modules/@anthropic-ai/sdk/resources/beta/organization/plugins/plugins.mjs"() {
     init_resource();
@@ -48881,44 +49031,13 @@ var init_plugins3 = __esm({
     init_shares();
     init_versions2();
     init_versions2();
-    init_error();
     init_pagination();
     init_headers();
     init_tracing();
     init_uploads();
     init_path();
-    BetaScanFailedError = /* @__PURE__ */ (() => {
-      class BetaScanFailedError2 extends BadRequestError {
-      }
-      BetaScanFailedError2._errorName = "BetaScanFailedError";
-      return BetaScanFailedError2;
-    })();
-    BetaPluginNameTakenError = /* @__PURE__ */ (() => {
-      class BetaPluginNameTakenError2 extends ConflictError {
-      }
-      BetaPluginNameTakenError2._errorName = "BetaPluginNameTakenError";
-      return BetaPluginNameTakenError2;
-    })();
-    BetaScanPendingError = /* @__PURE__ */ (() => {
-      class BetaScanPendingError2 extends ConflictError {
-      }
-      BetaScanPendingError2._errorName = "BetaScanPendingError";
-      return BetaScanPendingError2;
-    })();
-    BetaSkillNameTakenError = /* @__PURE__ */ (() => {
-      class BetaSkillNameTakenError2 extends ConflictError {
-      }
-      BetaSkillNameTakenError2._errorName = "BetaSkillNameTakenError";
-      return BetaSkillNameTakenError2;
-    })();
-    BetaRegistrationPendingError = /* @__PURE__ */ (() => {
-      class BetaRegistrationPendingError2 extends ServiceUnavailableError {
-      }
-      BetaRegistrationPendingError2._errorName = "BetaRegistrationPendingError";
-      return BetaRegistrationPendingError2;
-    })();
     Plugins3 = /* @__PURE__ */ (() => {
-      class Plugins5 extends APIResource {
+      class Plugins6 extends APIResource {
         constructor() {
           super(...arguments);
           this.versions = new Versions2(this._client);
@@ -48956,20 +49075,22 @@ var init_plugins3 = __esm({
          *
          * **Accepted credentials:** an Admin API key with the `write:plugins` scope.
          *
-         * Every request must include the beta header
-         * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-         * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-         * available to Claude Enterprise organizations only. It is not available to Claude
-         * Platform (Claude Console) organizations, or to organizations with HIPAA
-         * readiness enabled.
+         * **Rate limit:** 60 requests per minute per organization, shared by all Plugins
+         * API requests that create, change, or delete something.
+         *
+         * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+         * A request without it must send `anthropic-version`. The Plugins API is available
+         * to Claude Enterprise organizations only. It is not available to Claude Platform
+         * (Claude Console) organizations, or to organizations with HIPAA readiness
+         * enabled.
          *
          * @throws {CMEKKeyDisabledError}
          * @throws {CMEKKeyNetworkBlockedError}
-         * @throws {BetaUnsupportedCharsetError}
+         * @throws {UnsupportedCharsetError}
          * @throws {SandboxEgressRestrictedError}
-         * @throws {BetaPluginNameTakenError}
-         * @throws {BetaSkillNameTakenError}
-         * @throws {BetaRegistrationPendingError}
+         * @throws {PluginNameTakenError}
+         * @throws {SkillNameTakenError}
+         * @throws {RegistrationPendingError}
          *
          * @example
          * ```ts
@@ -48985,11 +49106,11 @@ var init_plugins3 = __esm({
             body,
             ...options,
             headers: buildHeaders([
-              { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+              { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.plugins.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.plugins.create", options, {
               route: "/v1/organizations/plugins",
               createdIDAttribute: "anthropic.organization.plugin.id"
             })
@@ -49000,14 +49121,18 @@ var init_plugins3 = __esm({
          *
          * **Accepted credentials:** an Admin API key with the `read:plugins` or
          * `read:org_audit` scope, or a Compliance Access Key with the
-         * `read:compliance_org_data` scope.
+         * `read:compliance_org_data` scope. That scope is accepted only while the
+         * Compliance API is enabled.
          *
-         * Every request must include the beta header
-         * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-         * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-         * available to Claude Enterprise organizations only. It is not available to Claude
-         * Platform (Claude Console) organizations, or to organizations with HIPAA
-         * readiness enabled.
+         * **Rate limit:** 300 requests per minute for the organization the key was created
+         * in (the parent organization, if the key has no organization of its own), shared
+         * by all Plugins API `GET` and validation requests.
+         *
+         * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+         * A request without it must send `anthropic-version`. The Plugins API is available
+         * to Claude Enterprise organizations only. It is not available to Claude Platform
+         * (Claude Console) organizations, or to organizations with HIPAA readiness
+         * enabled.
          *
          * @example
          * ```ts
@@ -49023,11 +49148,11 @@ var init_plugins3 = __esm({
             query,
             ...options,
             headers: buildHeaders([
-              { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+              { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.plugins.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.plugins.retrieve", options, {
               route: "/v1/organizations/plugins/{plugin_id}",
               queryParams: ["organization_id"],
               attributes: { "anthropic.organization.plugin.id": pluginID }
@@ -49066,19 +49191,21 @@ var init_plugins3 = __esm({
          *
          * **Accepted credentials:** an Admin API key with the `write:plugins` scope.
          *
-         * Every request must include the beta header
-         * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-         * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-         * available to Claude Enterprise organizations only. It is not available to Claude
-         * Platform (Claude Console) organizations, or to organizations with HIPAA
-         * readiness enabled.
+         * **Rate limit:** 60 requests per minute per organization, shared by all Plugins
+         * API requests that create, change, or delete something.
+         *
+         * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+         * A request without it must send `anthropic-version`. The Plugins API is available
+         * to Claude Enterprise organizations only. It is not available to Claude Platform
+         * (Claude Console) organizations, or to organizations with HIPAA readiness
+         * enabled.
          *
          * @throws {CMEKKeyDisabledError}
          * @throws {CMEKKeyNetworkBlockedError}
-         * @throws {BetaScanFailedError}
+         * @throws {ScanFailedError}
          * @throws {SandboxEgressRestrictedError}
-         * @throws {BetaScanPendingError}
-         * @throws {BetaSkillNameTakenError}
+         * @throws {ScanPendingError}
+         * @throws {SkillNameTakenError}
          *
          * @example
          * ```ts
@@ -49098,11 +49225,11 @@ var init_plugins3 = __esm({
             body,
             ...options,
             headers: buildHeaders([
-              { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+              { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.plugins.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.plugins.update", options, {
               route: "/v1/organizations/plugins/{plugin_id}",
               attributes: { "anthropic.organization.plugin.id": pluginID }
             })
@@ -49120,14 +49247,18 @@ var init_plugins3 = __esm({
          *
          * **Accepted credentials:** an Admin API key with the `read:plugins` or
          * `read:org_audit` scope, or a Compliance Access Key with the
-         * `read:compliance_org_data` scope.
+         * `read:compliance_org_data` scope. That scope is accepted only while the
+         * Compliance API is enabled.
          *
-         * Every request must include the beta header
-         * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-         * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-         * available to Claude Enterprise organizations only. It is not available to Claude
-         * Platform (Claude Console) organizations, or to organizations with HIPAA
-         * readiness enabled.
+         * **Rate limit:** 300 requests per minute for the organization the key was created
+         * in (the parent organization, if the key has no organization of its own), shared
+         * by all Plugins API `GET` and validation requests.
+         *
+         * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+         * A request without it must send `anthropic-version`. The Plugins API is available
+         * to Claude Enterprise organizations only. It is not available to Claude Platform
+         * (Claude Console) organizations, or to organizations with HIPAA readiness
+         * enabled.
          *
          * @example
          * ```ts
@@ -49143,11 +49274,11 @@ var init_plugins3 = __esm({
             query,
             ...options,
             headers: buildHeaders([
-              { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+              { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.plugins.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.plugins.list", options, {
               route: "/v1/organizations/plugins",
               queryParams: [
                 "created_at[gt]",
@@ -49182,12 +49313,14 @@ var init_plugins3 = __esm({
          *
          * **Accepted credentials:** an Admin API key with the `write:plugins` scope.
          *
-         * Every request must include the beta header
-         * `anthropic-beta: ce-plugins-2026-09-01`. A request without it returns `404`,
-         * exactly as if the endpoint did not exist. The Plugins API is in beta and is
-         * available to Claude Enterprise organizations only. It is not available to Claude
-         * Platform (Claude Console) organizations, or to organizations with HIPAA
-         * readiness enabled.
+         * **Rate limit:** 60 requests per minute per organization, shared by all Plugins
+         * API requests that create, change, or delete something.
+         *
+         * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+         * A request without it must send `anthropic-version`. The Plugins API is available
+         * to Claude Enterprise organizations only. It is not available to Claude Platform
+         * (Claude Console) organizations, or to organizations with HIPAA readiness
+         * enabled.
          *
          * @throws {CMEKKeyDisabledError}
          * @throws {SandboxEgressRestrictedError}
@@ -49205,26 +49338,21 @@ var init_plugins3 = __esm({
           return this._client.delete(path`/v1/organizations/plugins/${pluginID}`, {
             ...options,
             headers: buildHeaders([
-              { "anthropic-beta": [...betas ?? [], "ce-plugins-2026-09-01"].toString() },
+              { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.plugins.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.plugins.delete", options, {
               route: "/v1/organizations/plugins/{plugin_id}",
               attributes: { "anthropic.organization.plugin.id": pluginID }
             })
           });
         }
       }
-      Plugins5.BetaScanFailedError = BetaScanFailedError;
-      Plugins5.BetaPluginNameTakenError = BetaPluginNameTakenError;
-      Plugins5.BetaScanPendingError = BetaScanPendingError;
-      Plugins5.BetaSkillNameTakenError = BetaSkillNameTakenError;
-      Plugins5.BetaRegistrationPendingError = BetaRegistrationPendingError;
-      Plugins5.Versions = Versions2;
-      Plugins5.InstallationSettings = InstallationSettings;
-      Plugins5.Shares = Shares;
-      return Plugins5;
+      Plugins6.Versions = Versions2;
+      Plugins6.InstallationSettings = InstallationSettings;
+      Plugins6.Shares = Shares;
+      return Plugins6;
     })();
   }
 });
@@ -49261,7 +49389,7 @@ var init_data_controls = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.providers.google.projects.data_controls.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.providers.google.projects.data_controls.retrieve", options, {
             route: "/v1/organizations/providers/google/projects/{project_number}/data_controls",
             attributes: { "anthropic.organization.provider.google.project.id": projectNumber }
           })
@@ -49312,7 +49440,7 @@ var init_data_controls = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.providers.google.projects.data_controls.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.providers.google.projects.data_controls.update", options, {
             route: "/v1/organizations/providers/google/projects/{project_number}/data_controls",
             attributes: { "anthropic.organization.provider.google.project.id": projectNumber }
           })
@@ -49411,7 +49539,7 @@ var init_members = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.members.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.members.list", options, {
             route: "/v1/organizations/rbac_groups/{rbac_group_id}/members",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.organization.rbac_group.id": rbacGroupID }
@@ -49442,7 +49570,7 @@ var init_members = __esm({
           body,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.members.add", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.members.add", options, {
             route: "/v1/organizations/rbac_groups/{rbac_group_id}/members",
             attributes: { "anthropic.organization.rbac_group.id": rbacGroupID },
             createdIDAttribute: "anthropic.organization.rbac_group.member.id",
@@ -49474,7 +49602,7 @@ var init_members = __esm({
         return this._client.delete(path`/v1/organizations/rbac_groups/${rbac_group_id}/members/${userID}`, {
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.members.remove", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.members.remove", options, {
             route: "/v1/organizations/rbac_groups/{rbac_group_id}/members/{user_id}",
             attributes: {
               "anthropic.organization.rbac_group.id": rbac_group_id,
@@ -49531,7 +49659,7 @@ var init_rbac_groups2 = __esm({
             body,
             ...options,
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.create", options, {
               route: "/v1/organizations/rbac_groups",
               createdIDAttribute: "anthropic.organization.rbac_group.id"
             })
@@ -49554,7 +49682,7 @@ var init_rbac_groups2 = __esm({
           return this._client.get(path`/v1/organizations/rbac_groups/${rbacGroupID}`, {
             ...options,
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.retrieve", options, {
               route: "/v1/organizations/rbac_groups/{rbac_group_id}",
               attributes: { "anthropic.organization.rbac_group.id": rbacGroupID }
             })
@@ -49582,7 +49710,7 @@ var init_rbac_groups2 = __esm({
             body,
             ...options,
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.update", options, {
               route: "/v1/organizations/rbac_groups/{rbac_group_id}",
               attributes: { "anthropic.organization.rbac_group.id": rbacGroupID }
             })
@@ -49606,7 +49734,7 @@ var init_rbac_groups2 = __esm({
             query,
             ...options,
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.list", options, {
               route: "/v1/organizations/rbac_groups",
               queryParams: ["limit", "page"]
             })
@@ -49634,7 +49762,7 @@ var init_rbac_groups2 = __esm({
           return this._client.delete(path`/v1/organizations/rbac_groups/${rbacGroupID}`, {
             ...options,
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.delete", options, {
               route: "/v1/organizations/rbac_groups/{rbac_group_id}",
               attributes: { "anthropic.organization.rbac_group.id": rbacGroupID }
             })
@@ -49681,7 +49809,7 @@ var init_permissions = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.rbac_roles.permissions.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.rbac_roles.permissions.list", options, {
             route: "/v1/organizations/rbac_roles/{rbac_role_id}/permissions",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.organization.rbac_role.id": rbacRoleID }
@@ -49729,7 +49857,7 @@ var init_rbac_roles2 = __esm({
           return this._client.get(path`/v1/organizations/rbac_roles/${rbacRoleID}`, {
             ...options,
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.rbac_roles.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.rbac_roles.retrieve", options, {
               route: "/v1/organizations/rbac_roles/{rbac_role_id}",
               attributes: { "anthropic.organization.rbac_role.id": rbacRoleID }
             })
@@ -49756,7 +49884,7 @@ var init_rbac_roles2 = __esm({
             query,
             ...options,
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.rbac_roles.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.rbac_roles.list", options, {
               route: "/v1/organizations/rbac_roles",
               queryParams: ["limit", "page"]
             })
@@ -49819,7 +49947,7 @@ var init_workspaces2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.workspaces.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.workspaces.list", options, {
             route: "/v1/organizations/service_accounts/{service_account_id}/workspaces",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.organization.service_account.id": serviceAccountID }
@@ -49864,7 +49992,7 @@ var init_workspaces2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.workspaces.add", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.workspaces.add", options, {
             route: "/v1/organizations/service_accounts/{service_account_id}/workspaces",
             attributes: { "anthropic.organization.service_account.id": serviceAccountID },
             createdIDAttribute: "anthropic.organization.service_account.workspace.id",
@@ -49908,7 +50036,7 @@ var init_workspaces2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.workspaces.remove", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.workspaces.remove", options, {
             route: "/v1/organizations/service_accounts/{service_account_id}/workspaces/{workspace_id}",
             attributes: {
               "anthropic.organization.service_account.id": service_account_id,
@@ -49973,7 +50101,7 @@ var init_service_accounts = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.create", options, {
               route: "/v1/organizations/service_accounts",
               createdIDAttribute: "anthropic.organization.service_account.id"
             })
@@ -50004,7 +50132,7 @@ var init_service_accounts = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.retrieve", options, {
               route: "/v1/organizations/service_accounts/{service_account_id}",
               attributes: { "anthropic.organization.service_account.id": serviceAccountID }
             })
@@ -50044,7 +50172,7 @@ var init_service_accounts = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.update", options, {
               route: "/v1/organizations/service_accounts/{service_account_id}",
               attributes: { "anthropic.organization.service_account.id": serviceAccountID }
             })
@@ -50080,7 +50208,7 @@ var init_service_accounts = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.list", options, {
               route: "/v1/organizations/service_accounts",
               queryParams: ["include_archived", "limit", "page"]
             })
@@ -50119,7 +50247,7 @@ var init_service_accounts = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.archive", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.archive", options, {
               route: "/v1/organizations/service_accounts/{service_account_id}/archive",
               attributes: { "anthropic.organization.service_account.id": serviceAccountID }
             })
@@ -50163,7 +50291,7 @@ var init_effective = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.spend_limits.effective.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.spend_limits.effective.list", options, {
             route: "/v1/organizations/spend_limits/effective",
             queryParams: ["limit", "page", "period", "user_ids"]
           })
@@ -50200,7 +50328,7 @@ var init_increase_requests = __esm({
         return this._client.get(path`/v1/organizations/spend_limit_increase_requests/${spendLimitIncreaseRequestID}`, {
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.retrieve", options, {
             route: "/v1/organizations/spend_limit_increase_requests/{spend_limit_increase_request_id}",
             attributes: {
               "anthropic.organization.spend_limit_increase_request.id": spendLimitIncreaseRequestID
@@ -50227,7 +50355,7 @@ var init_increase_requests = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.list", options, {
             route: "/v1/organizations/spend_limit_increase_requests",
             queryParams: ["actor_ids", "limit", "page", "status"]
           })
@@ -50256,7 +50384,7 @@ var init_increase_requests = __esm({
           body,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.approve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.approve", options, {
             route: "/v1/organizations/spend_limit_increase_requests/{spend_limit_increase_request_id}/approve",
             attributes: {
               "anthropic.organization.spend_limit_increase_request.id": spendLimitIncreaseRequestID
@@ -50286,7 +50414,7 @@ var init_increase_requests = __esm({
           body,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.deny", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.deny", options, {
             route: "/v1/organizations/spend_limit_increase_requests/{spend_limit_increase_request_id}/deny",
             attributes: {
               "anthropic.organization.spend_limit_increase_request.id": spendLimitIncreaseRequestID
@@ -50342,7 +50470,7 @@ var init_spend_limits = __esm({
           return this._client.get(path`/v1/organizations/spend_limits/${spendLimitID}`, {
             ...options,
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.spend_limits.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.spend_limits.retrieve", options, {
               route: "/v1/organizations/spend_limits/{spend_limit_id}",
               attributes: { "anthropic.organization.spend_limit.id": spendLimitID }
             })
@@ -50378,7 +50506,7 @@ var init_spend_limits = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.spend_limits.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.spend_limits.list", options, {
               route: "/v1/organizations/spend_limits",
               queryParams: ["limit", "page", "scope_type", "workspace_id"]
             })
@@ -50409,7 +50537,7 @@ var init_spend_limits = __esm({
           return this._client.delete(path`/v1/organizations/spend_limits/${spendLimitID}`, {
             ...options,
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.spend_limits.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.spend_limits.delete", options, {
               route: "/v1/organizations/spend_limits/{spend_limit_id}",
               attributes: { "anthropic.organization.spend_limit.id": spendLimitID }
             })
@@ -50450,7 +50578,7 @@ var init_spend_limits = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.spend_limits.set", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.spend_limits.set", options, {
               route: "/v1/organizations/spend_limits",
               createdIDAttribute: "anthropic.organization.spend_limit.id"
             })
@@ -50501,11 +50629,11 @@ var init_workspaces3 = __esm({
           query,
           ...options,
           headers: buildHeaders([
-            { "anthropic-beta": [...betas ?? [], "telemetry-destinations-2026-08-11"].toString() },
+            { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.telemetry_destinations.workspaces.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.workspaces.list", options, {
             route: "/v1/organizations/telemetry_destinations/{destination_id}/workspaces",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.organization.telemetry_destination.id": destinationID }
@@ -50542,11 +50670,11 @@ var init_workspaces3 = __esm({
         return this._client.post(path`/v1/organizations/telemetry_destinations/${destination_id}/workspaces/${workspaceID}`, {
           ...options,
           headers: buildHeaders([
-            { "anthropic-beta": [...betas ?? [], "telemetry-destinations-2026-08-11"].toString() },
+            { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.telemetry_destinations.workspaces.add", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.workspaces.add", options, {
             route: "/v1/organizations/telemetry_destinations/{destination_id}/workspaces/{workspace_id}",
             attributes: {
               "anthropic.organization.telemetry_destination.id": destination_id,
@@ -50582,11 +50710,11 @@ var init_workspaces3 = __esm({
         return this._client.delete(path`/v1/organizations/telemetry_destinations/${destination_id}/workspaces/${workspaceID}`, {
           ...options,
           headers: buildHeaders([
-            { "anthropic-beta": [...betas ?? [], "telemetry-destinations-2026-08-11"].toString() },
+            { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.telemetry_destinations.workspaces.remove", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.workspaces.remove", options, {
             route: "/v1/organizations/telemetry_destinations/{destination_id}/workspaces/{workspace_id}",
             attributes: {
               "anthropic.organization.telemetry_destination.id": destination_id,
@@ -50611,7 +50739,7 @@ var init_telemetry_destinations = __esm({
     init_tracing();
     init_path();
     TelemetryDestinations = /* @__PURE__ */ (() => {
-      class TelemetryDestinations2 extends APIResource {
+      class TelemetryDestinations3 extends APIResource {
         constructor() {
           super(...arguments);
           this.workspaces = new Workspaces3(this._client);
@@ -50643,11 +50771,11 @@ var init_telemetry_destinations = __esm({
             body,
             ...options,
             headers: buildHeaders([
-              { "anthropic-beta": [...betas ?? [], "telemetry-destinations-2026-08-11"].toString() },
+              { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.telemetry_destinations.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.create", options, {
               route: "/v1/organizations/telemetry_destinations",
               createdIDAttribute: "anthropic.organization.telemetry_destination.id"
             })
@@ -50673,11 +50801,11 @@ var init_telemetry_destinations = __esm({
           return this._client.get(path`/v1/organizations/telemetry_destinations/${destinationID}`, {
             ...options,
             headers: buildHeaders([
-              { "anthropic-beta": [...betas ?? [], "telemetry-destinations-2026-08-11"].toString() },
+              { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.telemetry_destinations.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.retrieve", options, {
               route: "/v1/organizations/telemetry_destinations/{destination_id}",
               attributes: { "anthropic.organization.telemetry_destination.id": destinationID }
             })
@@ -50715,11 +50843,11 @@ var init_telemetry_destinations = __esm({
             body,
             ...options,
             headers: buildHeaders([
-              { "anthropic-beta": [...betas ?? [], "telemetry-destinations-2026-08-11"].toString() },
+              { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.telemetry_destinations.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.update", options, {
               route: "/v1/organizations/telemetry_destinations/{destination_id}",
               attributes: { "anthropic.organization.telemetry_destination.id": destinationID }
             })
@@ -50747,11 +50875,11 @@ var init_telemetry_destinations = __esm({
             query,
             ...options,
             headers: buildHeaders([
-              { "anthropic-beta": [...betas ?? [], "telemetry-destinations-2026-08-11"].toString() },
+              { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.telemetry_destinations.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.list", options, {
               route: "/v1/organizations/telemetry_destinations",
               queryParams: ["limit", "page", "workspace_ids"]
             })
@@ -50781,11 +50909,11 @@ var init_telemetry_destinations = __esm({
           return this._client.delete(path`/v1/organizations/telemetry_destinations/${destinationID}`, {
             ...options,
             headers: buildHeaders([
-              { "anthropic-beta": [...betas ?? [], "telemetry-destinations-2026-08-11"].toString() },
+              { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.telemetry_destinations.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.delete", options, {
               route: "/v1/organizations/telemetry_destinations/{destination_id}",
               attributes: { "anthropic.organization.telemetry_destination.id": destinationID }
             })
@@ -50814,19 +50942,19 @@ var init_telemetry_destinations = __esm({
           return this._client.post(path`/v1/organizations/telemetry_destinations/${destinationID}/test`, {
             ...options,
             headers: buildHeaders([
-              { "anthropic-beta": [...betas ?? [], "telemetry-destinations-2026-08-11"].toString() },
+              { ...betas?.toString() != null ? { "anthropic-beta": betas?.toString() } : void 0 },
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.telemetry_destinations.test", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.test", options, {
               route: "/v1/organizations/telemetry_destinations/{destination_id}/test",
               attributes: { "anthropic.organization.telemetry_destination.id": destinationID }
             })
           });
         }
       }
-      TelemetryDestinations2.Workspaces = Workspaces3;
-      return TelemetryDestinations2;
+      TelemetryDestinations3.Workspaces = Workspaces3;
+      return TelemetryDestinations3;
     })();
   }
 });
@@ -50857,7 +50985,7 @@ var init_members2 = __esm({
         return this._client.get(path`/v1/organizations/workspaces/${workspace_id}/members/${userID}`, {
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.members.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.members.retrieve", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/members/{user_id}",
             attributes: {
               "anthropic.organization.workspace.id": workspace_id,
@@ -50890,7 +51018,7 @@ var init_members2 = __esm({
           body,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.members.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.members.update", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/members/{user_id}",
             attributes: {
               "anthropic.organization.workspace.id": workspace_id,
@@ -50917,7 +51045,7 @@ var init_members2 = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.members.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.members.list", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/members",
             queryParams: ["after_id", "before_id", "limit"],
             attributes: { "anthropic.organization.workspace.id": workspaceID }
@@ -50947,7 +51075,7 @@ var init_members2 = __esm({
           body,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.members.add", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.members.add", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/members",
             attributes: { "anthropic.organization.workspace.id": workspaceID },
             createdIDAttribute: "anthropic.organization.workspace.member.id",
@@ -50974,7 +51102,7 @@ var init_members2 = __esm({
         return this._client.delete(path`/v1/organizations/workspaces/${workspace_id}/members/${userID}`, {
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.members.remove", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.members.remove", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/members/{user_id}",
             attributes: {
               "anthropic.organization.workspace.id": workspace_id,
@@ -51028,7 +51156,7 @@ var init_rate_limits2 = __esm({
           body,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.rate_limits.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.rate_limits.update", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/rate_limits/{rate_limit_id}",
             attributes: {
               "anthropic.organization.workspace.id": workspace_id,
@@ -51064,7 +51192,7 @@ var init_rate_limits2 = __esm({
           query,
           ...options,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.rate_limits.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.rate_limits.list", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/rate_limits",
             queryParams: ["group_type", "include_inherited", "limit", "page"],
             attributes: { "anthropic.organization.workspace.id": workspaceID }
@@ -51117,7 +51245,7 @@ var init_service_accounts2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.service_accounts.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.service_accounts.retrieve", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/service_accounts/{service_account_id}",
             attributes: {
               "anthropic.organization.workspace.id": workspace_id,
@@ -51164,7 +51292,7 @@ var init_service_accounts2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.service_accounts.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.service_accounts.update", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/service_accounts/{service_account_id}",
             attributes: {
               "anthropic.organization.workspace.id": workspace_id,
@@ -51207,7 +51335,7 @@ var init_service_accounts2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.service_accounts.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.service_accounts.list", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/service_accounts",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.organization.workspace.id": workspaceID }
@@ -51254,7 +51382,7 @@ var init_service_accounts2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.service_accounts.add", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.service_accounts.add", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/service_accounts",
             attributes: { "anthropic.organization.workspace.id": workspaceID },
             createdIDAttribute: "anthropic.organization.workspace.service_account.id",
@@ -51296,7 +51424,7 @@ var init_service_accounts2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.service_accounts.remove", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.service_accounts.remove", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/service_accounts/{service_account_id}",
             attributes: {
               "anthropic.organization.workspace.id": workspace_id,
@@ -51344,7 +51472,7 @@ var init_workspaces4 = __esm({
       return BetaWorkspaceChangedConcurrentlyError2;
     })();
     Workspaces4 = /* @__PURE__ */ (() => {
-      class Workspaces8 extends APIResource {
+      class Workspaces9 extends APIResource {
         constructor() {
           super(...arguments);
           this.rateLimits = new RateLimits2(this._client);
@@ -51395,7 +51523,7 @@ var init_workspaces4 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.create", options, {
               route: "/v1/organizations/workspaces",
               createdIDAttribute: "anthropic.organization.workspace.id"
             })
@@ -51421,7 +51549,7 @@ var init_workspaces4 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.retrieve", options, {
               route: "/v1/organizations/workspaces/{workspace_id}",
               attributes: { "anthropic.organization.workspace.id": workspaceID }
             })
@@ -51477,7 +51605,7 @@ var init_workspaces4 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.update", options, {
               route: "/v1/organizations/workspaces/{workspace_id}",
               attributes: { "anthropic.organization.workspace.id": workspaceID }
             })
@@ -51504,7 +51632,7 @@ var init_workspaces4 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.list", options, {
               route: "/v1/organizations/workspaces",
               queryParams: [
                 "after_id",
@@ -51541,20 +51669,20 @@ var init_workspaces4 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.archive", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.archive", options, {
               route: "/v1/organizations/workspaces/{workspace_id}/archive",
               attributes: { "anthropic.organization.workspace.id": workspaceID }
             })
           });
         }
       }
-      Workspaces8.BetaHumanReviewOnWithExternalStorageError = BetaHumanReviewOnWithExternalStorageError;
-      Workspaces8.BetaTranscriptsStorageRequiredError = BetaTranscriptsStorageRequiredError;
-      Workspaces8.BetaWorkspaceChangedConcurrentlyError = BetaWorkspaceChangedConcurrentlyError;
-      Workspaces8.RateLimits = RateLimits2;
-      Workspaces8.Members = Members2;
-      Workspaces8.ServiceAccounts = ServiceAccounts2;
-      return Workspaces8;
+      Workspaces9.BetaHumanReviewOnWithExternalStorageError = BetaHumanReviewOnWithExternalStorageError;
+      Workspaces9.BetaTranscriptsStorageRequiredError = BetaTranscriptsStorageRequiredError;
+      Workspaces9.BetaWorkspaceChangedConcurrentlyError = BetaWorkspaceChangedConcurrentlyError;
+      Workspaces9.RateLimits = RateLimits2;
+      Workspaces9.Members = Members2;
+      Workspaces9.ServiceAccounts = ServiceAccounts2;
+      return Workspaces9;
     })();
   }
 });
@@ -51711,7 +51839,7 @@ var init_organization = __esm({
           return this._client.get("/v1/organizations/me", {
             ...options,
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.organization.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.retrieve", options, {
               route: "/v1/organizations/me"
             })
           });
@@ -51776,11 +51904,6 @@ var init_organization = __esm({
       Organization3.BetaRBACGroupNotFoundError = BetaRBACGroupNotFoundError;
       Organization3.RBACRoles = RBACRoles2;
       Organization3.Plugins = Plugins3;
-      Organization3.BetaScanFailedError = BetaScanFailedError;
-      Organization3.BetaPluginNameTakenError = BetaPluginNameTakenError;
-      Organization3.BetaScanPendingError = BetaScanPendingError;
-      Organization3.BetaSkillNameTakenError = BetaSkillNameTakenError;
-      Organization3.BetaRegistrationPendingError = BetaRegistrationPendingError;
       Organization3.PluginMarketplaces = PluginMarketplaces;
       Organization3.Connectors = Connectors2;
       Organization3.BetaConnectorPreviouslyRemovedError = BetaConnectorPreviouslyRemovedError;
@@ -51807,6 +51930,7 @@ var init_organization = __esm({
       Organization3.BetaRepositoryNotAvailableError = BetaRepositoryNotAvailableError;
       Organization3.BetaRepositoryReadOnlyError = BetaRepositoryReadOnlyError;
       Organization3.BetaRepositoryRenamedError = BetaRepositoryRenamedError;
+      Organization3.BetaRepositoryWritableError = BetaRepositoryWritableError;
       Organization3.BetaSlackChannelSetUpSettingsRefusedError = BetaSlackChannelSetUpSettingsRefusedError;
       Organization3.BetaAPIKeyScopeMissingError = BetaAPIKeyScopeMissingError;
       Organization3.BetaClaudeTagWritesNotEnabledError = BetaClaudeTagWritesNotEnabledError;
@@ -51863,7 +51987,7 @@ var init_events = __esm({
               ["data", "agent", "multiagent", "subagents", "predefined_agents", "mcp_servers", "url"],
               ["data", "agent", "multiagent", "workflows", "predefined_agents", "mcp_servers", "url"]
             ],
-            __span: startApiCallSpan(this._client, "anthropic.sessions.events.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.sessions.events.list", options, {
               route: "/v1/sessions/{session_id}/events",
               queryParams: [
                 "created_at[gt]",
@@ -51916,7 +52040,7 @@ var init_events = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.sessions.events.send", options, {
+            __span: startAPICallSpan(this._client, "anthropic.sessions.events.send", options, {
               route: "/v1/sessions/{session_id}/events",
               attributes: { "anthropic.session.id": sessionID }
             })
@@ -51949,7 +52073,7 @@ var init_events = __esm({
             ]),
             stream: true,
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.sessions.events.stream", options, {
+            __span: startAPICallSpan(this._client, "anthropic.sessions.events.stream", options, {
               route: "/v1/sessions/{session_id}/events/stream",
               queryParams: ["event_deltas"],
               attributes: { "anthropic.session.id": sessionID }
@@ -52019,7 +52143,7 @@ var init_resources = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.sessions.resources.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.sessions.resources.retrieve", options, {
             route: "/v1/sessions/{session_id}/resources/{resource_id}",
             attributes: { "anthropic.session.id": session_id, "anthropic.session.resource.id": resourceID }
           })
@@ -52053,7 +52177,7 @@ var init_resources = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.sessions.resources.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.sessions.resources.update", options, {
             route: "/v1/sessions/{session_id}/resources/{resource_id}",
             attributes: { "anthropic.session.id": session_id, "anthropic.session.resource.id": resourceID }
           })
@@ -52085,7 +52209,7 @@ var init_resources = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.sessions.resources.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.sessions.resources.list", options, {
             route: "/v1/sessions/{session_id}/resources",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.session.id": sessionID }
@@ -52116,7 +52240,7 @@ var init_resources = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.sessions.resources.delete", options, {
+          __span: startAPICallSpan(this._client, "anthropic.sessions.resources.delete", options, {
             route: "/v1/sessions/{session_id}/resources/{resource_id}",
             attributes: { "anthropic.session.id": session_id, "anthropic.session.resource.id": resourceID }
           })
@@ -52150,7 +52274,7 @@ var init_resources = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.sessions.resources.add", options, {
+          __span: startAPICallSpan(this._client, "anthropic.sessions.resources.add", options, {
             route: "/v1/sessions/{session_id}/resources",
             attributes: { "anthropic.session.id": sessionID },
             createdIDAttribute: "anthropic.session.resource.id"
@@ -52204,7 +52328,7 @@ var init_events2 = __esm({
             ["data", "agent", "multiagent", "subagents", "predefined_agents", "mcp_servers", "url"],
             ["data", "agent", "multiagent", "workflows", "predefined_agents", "mcp_servers", "url"]
           ],
-          __span: startApiCallSpan(this._client, "anthropic.sessions.threads.events.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.sessions.threads.events.list", options, {
             route: "/v1/sessions/{session_id}/threads/{thread_id}/events",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.session.id": session_id, "anthropic.session.thread.id": threadID }
@@ -52240,7 +52364,7 @@ var init_events2 = __esm({
           ]),
           stream: true,
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.sessions.threads.events.stream", options, {
+          __span: startAPICallSpan(this._client, "anthropic.sessions.threads.events.stream", options, {
             route: "/v1/sessions/{session_id}/threads/{thread_id}/stream",
             queryParams: ["event_deltas"],
             attributes: { "anthropic.session.id": session_id, "anthropic.session.thread.id": threadID }
@@ -52293,7 +52417,7 @@ var init_threads = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["agent", "mcp_servers", "url"]],
-            __span: startApiCallSpan(this._client, "anthropic.sessions.threads.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.sessions.threads.retrieve", options, {
               route: "/v1/sessions/{session_id}/threads/{thread_id}",
               attributes: { "anthropic.session.id": session_id, "anthropic.session.thread.id": threadID }
             })
@@ -52326,7 +52450,7 @@ var init_threads = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["data", "agent", "mcp_servers", "url"]],
-            __span: startApiCallSpan(this._client, "anthropic.sessions.threads.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.sessions.threads.list", options, {
               route: "/v1/sessions/{session_id}/threads",
               queryParams: ["limit", "page", "statuses"],
               attributes: { "anthropic.session.id": sessionID }
@@ -52358,7 +52482,7 @@ var init_threads = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["agent", "mcp_servers", "url"]],
-            __span: startApiCallSpan(this._client, "anthropic.sessions.threads.archive", options, {
+            __span: startAPICallSpan(this._client, "anthropic.sessions.threads.archive", options, {
               route: "/v1/sessions/{session_id}/threads/{thread_id}/archive",
               attributes: { "anthropic.session.id": session_id, "anthropic.session.thread.id": threadID }
             })
@@ -52440,7 +52564,7 @@ var init_sessions = __esm({
           };
           return this._client.post("/v1/sessions", {
             ...request2,
-            __span: startApiCallSpan(this._client, "anthropic.sessions.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.sessions.create", options, {
               route: "/v1/sessions",
               attributes: sessionsCreateSpanAttributes(body),
               createdIDAttribute: "anthropic.session.id",
@@ -52477,7 +52601,7 @@ var init_sessions = __esm({
               ["agent", "multiagent", "subagents", "predefined_agents", "mcp_servers", "url"],
               ["agent", "multiagent", "workflows", "predefined_agents", "mcp_servers", "url"]
             ],
-            __span: startApiCallSpan(this._client, "anthropic.sessions.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.sessions.retrieve", options, {
               route: "/v1/sessions/{session_id}",
               attributes: { "anthropic.session.id": sessionID }
             })
@@ -52514,7 +52638,7 @@ var init_sessions = __esm({
               ["agent", "multiagent", "subagents", "predefined_agents", "mcp_servers", "url"],
               ["agent", "multiagent", "workflows", "predefined_agents", "mcp_servers", "url"]
             ],
-            __span: startApiCallSpan(this._client, "anthropic.sessions.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.sessions.update", options, {
               route: "/v1/sessions/{session_id}",
               attributes: { "anthropic.session.id": sessionID }
             })
@@ -52550,7 +52674,7 @@ var init_sessions = __esm({
               ["data", "agent", "multiagent", "subagents", "predefined_agents", "mcp_servers", "url"],
               ["data", "agent", "multiagent", "workflows", "predefined_agents", "mcp_servers", "url"]
             ],
-            __span: startApiCallSpan(this._client, "anthropic.sessions.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.sessions.list", options, {
               route: "/v1/sessions",
               queryParams: [
                 "agent_id",
@@ -52593,7 +52717,7 @@ var init_sessions = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.sessions.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.sessions.delete", options, {
               route: "/v1/sessions/{session_id}",
               attributes: { "anthropic.session.id": sessionID }
             })
@@ -52628,7 +52752,7 @@ var init_sessions = __esm({
               ["agent", "multiagent", "subagents", "predefined_agents", "mcp_servers", "url"],
               ["agent", "multiagent", "workflows", "predefined_agents", "mcp_servers", "url"]
             ],
-            __span: startApiCallSpan(this._client, "anthropic.sessions.archive", options, {
+            __span: startAPICallSpan(this._client, "anthropic.sessions.archive", options, {
               route: "/v1/sessions/{session_id}/archive",
               attributes: { "anthropic.session.id": sessionID }
             })
@@ -52661,6 +52785,7 @@ var init_versions3 = __esm({
        * @throws {CMEKKeyDisabledError}
        * @throws {CMEKKeyNetworkBlockedError}
        * @throws {OrganizationOnHoldError}
+       * @throws {StorageQuotaExceededError}
        * @throws {CMEKContextUnavailableError}
        *
        * @example
@@ -52684,7 +52809,7 @@ var init_versions3 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.skills.versions.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.skills.versions.create", options, {
             route: "/v1/skills/{skill_id}/versions",
             attributes: { "anthropic.skill.id": skillID },
             createdIDAttribute: "anthropic.skill.version.id"
@@ -52717,7 +52842,7 @@ var init_versions3 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.skills.versions.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.skills.versions.retrieve", options, {
             route: "/v1/skills/{skill_id}/versions/{version}",
             attributes: { "anthropic.skill.id": skill_id, "anthropic.skill.version.id": version2 }
           })
@@ -52752,7 +52877,7 @@ var init_versions3 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.skills.versions.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.skills.versions.list", options, {
             route: "/v1/skills/{skill_id}/versions",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.skill.id": skillID }
@@ -52785,7 +52910,7 @@ var init_versions3 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.skills.versions.delete", options, {
+          __span: startAPICallSpan(this._client, "anthropic.skills.versions.delete", options, {
             route: "/v1/skills/{skill_id}/versions/{version}",
             attributes: { "anthropic.skill.id": skill_id, "anthropic.skill.version.id": version2 }
           })
@@ -52819,7 +52944,7 @@ var init_versions3 = __esm({
           ]),
           __qualifiers: { beta: "true" },
           __binaryResponse: true,
-          __span: startApiCallSpan(this._client, "anthropic.skills.versions.download", options, {
+          __span: startAPICallSpan(this._client, "anthropic.skills.versions.download", options, {
             route: "/v1/skills/{skill_id}/versions/{version}/content",
             attributes: { "anthropic.skill.id": skill_id, "anthropic.skill.version.id": version2 }
           })
@@ -52854,6 +52979,7 @@ var init_skills3 = __esm({
          * @throws {CMEKKeyDisabledError}
          * @throws {CMEKKeyNetworkBlockedError}
          * @throws {OrganizationOnHoldError}
+         * @throws {StorageQuotaExceededError}
          * @throws {CMEKContextUnavailableError}
          *
          * @example
@@ -52876,7 +53002,7 @@ var init_skills3 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.skills.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.skills.create", options, {
               route: "/v1/skills",
               createdIDAttribute: "anthropic.skill.id"
             })
@@ -52907,7 +53033,7 @@ var init_skills3 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.skills.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.skills.retrieve", options, {
               route: "/v1/skills/{skill_id}",
               attributes: { "anthropic.skill.id": skillID }
             })
@@ -52940,7 +53066,7 @@ var init_skills3 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.skills.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.skills.list", options, {
               route: "/v1/skills",
               queryParams: ["limit", "page", "source"]
             })
@@ -52971,7 +53097,7 @@ var init_skills3 = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.skills.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.skills.delete", options, {
               route: "/v1/skills/{skill_id}",
               attributes: { "anthropic.skill.id": skillID }
             })
@@ -53026,7 +53152,7 @@ var init_certificates = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.tunnels.certificates.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.tunnels.certificates.create", options, {
             route: "/v1/tunnels/{tunnel_id}/certificates",
             attributes: { "anthropic.tunnel.id": tunnelID },
             createdIDAttribute: "anthropic.tunnel.certificate.id"
@@ -53062,7 +53188,7 @@ var init_certificates = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.tunnels.certificates.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.tunnels.certificates.retrieve", options, {
             route: "/v1/tunnels/{tunnel_id}/certificates/{certificate_id}",
             attributes: { "anthropic.tunnel.id": tunnel_id, "anthropic.tunnel.certificate.id": certificateID }
           })
@@ -53100,7 +53226,7 @@ var init_certificates = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.tunnels.certificates.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.tunnels.certificates.list", options, {
             route: "/v1/tunnels/{tunnel_id}/certificates",
             queryParams: ["include_archived", "limit", "page"],
             attributes: { "anthropic.tunnel.id": tunnelID }
@@ -53139,7 +53265,7 @@ var init_certificates = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.tunnels.certificates.archive", options, {
+          __span: startAPICallSpan(this._client, "anthropic.tunnels.certificates.archive", options, {
             route: "/v1/tunnels/{tunnel_id}/certificates/{certificate_id}/archive",
             attributes: { "anthropic.tunnel.id": tunnel_id, "anthropic.tunnel.certificate.id": certificateID }
           })
@@ -53196,7 +53322,7 @@ var init_tunnels = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.tunnels.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.tunnels.create", options, {
               route: "/v1/tunnels",
               createdIDAttribute: "anthropic.tunnel.id"
             })
@@ -53229,7 +53355,7 @@ var init_tunnels = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.tunnels.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.tunnels.retrieve", options, {
               route: "/v1/tunnels/{tunnel_id}",
               attributes: { "anthropic.tunnel.id": tunnelID }
             })
@@ -53265,7 +53391,7 @@ var init_tunnels = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.tunnels.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.tunnels.list", options, {
               route: "/v1/tunnels",
               queryParams: ["include_archived", "limit", "page"]
             })
@@ -53301,7 +53427,7 @@ var init_tunnels = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.tunnels.archive", options, {
+            __span: startAPICallSpan(this._client, "anthropic.tunnels.archive", options, {
               route: "/v1/tunnels/{tunnel_id}/archive",
               attributes: { "anthropic.tunnel.id": tunnelID }
             })
@@ -53337,7 +53463,7 @@ var init_tunnels = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["tunnel_token"]],
-            __span: startApiCallSpan(this._client, "anthropic.tunnels.reveal_token", options, {
+            __span: startAPICallSpan(this._client, "anthropic.tunnels.reveal_token", options, {
               route: "/v1/tunnels/{tunnel_id}/reveal_token",
               attributes: { "anthropic.tunnel.id": tunnelID }
             })
@@ -53373,7 +53499,7 @@ var init_tunnels = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["tunnel_token"]],
-            __span: startApiCallSpan(this._client, "anthropic.tunnels.rotate_token", options, {
+            __span: startAPICallSpan(this._client, "anthropic.tunnels.rotate_token", options, {
               route: "/v1/tunnels/{tunnel_id}/rotate_token",
               attributes: { "anthropic.tunnel.id": tunnelID }
             })
@@ -53425,7 +53551,7 @@ var init_action_urls = __esm({
           ]),
           __qualifiers: { beta: "true" },
           __sensitiveProperties: [["url"]],
-          __span: startApiCallSpan(this._client, "anthropic.user_profiles.action_urls.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.user_profiles.action_urls.create", options, {
             route: "/v1/user_profiles/{user_profile_id}/action_urls",
             attributes: { "anthropic.user_profile.id": userProfileID }
           })
@@ -53486,7 +53612,7 @@ var init_eligibility_lists = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.user_profiles.eligibility_lists.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.user_profiles.eligibility_lists.retrieve", options, {
               route: "/v1/user_profiles/eligibility_lists/{eligibility_list_id}",
               attributes: { "anthropic.user_profile.eligibility_list.id": eligibilityListID }
             })
@@ -53523,7 +53649,7 @@ var init_eligibility_lists = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.user_profiles.eligibility_lists.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.user_profiles.eligibility_lists.list", options, {
               route: "/v1/user_profiles/eligibility_lists",
               queryParams: ["limit", "page", "policy"]
             })
@@ -53564,7 +53690,7 @@ var init_eligibility_lists = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __binaryResponse: true,
-            __span: startApiCallSpan(this._client, "anthropic.user_profiles.eligibility_lists.download", options, {
+            __span: startAPICallSpan(this._client, "anthropic.user_profiles.eligibility_lists.download", options, {
               route: "/v1/user_profiles/eligibility_lists/{eligibility_list_id}/content",
               attributes: { "anthropic.user_profile.eligibility_list.id": eligibilityListID }
             })
@@ -53614,7 +53740,7 @@ var init_data_controls2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.user_profiles.providers.google.data_controls.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.user_profiles.providers.google.data_controls.retrieve", options, {
             route: "/v1/user_profiles/{user_profile_id}/providers/google/data_controls",
             attributes: { "anthropic.user_profile.id": userProfileID }
           })
@@ -53649,7 +53775,7 @@ var init_data_controls2 = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.user_profiles.providers.google.data_controls.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.user_profiles.providers.google.data_controls.update", options, {
             route: "/v1/user_profiles/{user_profile_id}/providers/google/data_controls",
             attributes: { "anthropic.user_profile.id": userProfileID }
           })
@@ -53749,7 +53875,7 @@ var init_user_profiles = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.user_profiles.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.user_profiles.create", options, {
               route: "/v1/user_profiles",
               createdIDAttribute: "anthropic.user_profile.id"
             })
@@ -53782,7 +53908,7 @@ var init_user_profiles = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.user_profiles.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.user_profiles.retrieve", options, {
               route: "/v1/user_profiles/{user_profile_id}",
               attributes: { "anthropic.user_profile.id": userProfileID }
             })
@@ -53818,7 +53944,7 @@ var init_user_profiles = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.user_profiles.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.user_profiles.update", options, {
               route: "/v1/user_profiles/{user_profile_id}",
               attributes: { "anthropic.user_profile.id": userProfileID }
             })
@@ -53852,7 +53978,7 @@ var init_user_profiles = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.user_profiles.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.user_profiles.list", options, {
               route: "/v1/user_profiles",
               queryParams: ["enforcement_status", "limit", "order", "order_by", "page"]
             })
@@ -53885,7 +54011,7 @@ var init_user_profiles = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.user_profiles.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.user_profiles.delete", options, {
               route: "/v1/user_profiles/{user_profile_id}",
               attributes: { "anthropic.user_profile.id": userProfileID }
             })
@@ -53920,7 +54046,7 @@ var init_user_profiles = __esm({
             ]),
             __qualifiers: { beta: "true" },
             __sensitiveProperties: [["url"]],
-            __span: startApiCallSpan(this._client, "anthropic.user_profiles.create_enrollment_url", options, {
+            __span: startAPICallSpan(this._client, "anthropic.user_profiles.create_enrollment_url", options, {
               route: "/v1/user_profiles/{user_profile_id}/enrollment_url",
               attributes: { "anthropic.user_profile.id": userProfileID }
             })
@@ -53983,7 +54109,7 @@ var init_credentials = __esm({
             ["auth", "mcp_server_url"],
             ["auth", "refresh", "token_endpoint"]
           ],
-          __span: startApiCallSpan(this._client, "anthropic.vaults.credentials.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.vaults.credentials.create", options, {
             route: "/v1/vaults/{vault_id}/credentials",
             attributes: { "anthropic.vault.id": vaultID },
             createdIDAttribute: "anthropic.vault.credential.id"
@@ -54018,7 +54144,7 @@ var init_credentials = __esm({
             ["auth", "mcp_server_url"],
             ["auth", "refresh", "token_endpoint"]
           ],
-          __span: startApiCallSpan(this._client, "anthropic.vaults.credentials.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.vaults.credentials.retrieve", options, {
             route: "/v1/vaults/{vault_id}/credentials/{credential_id}",
             attributes: { "anthropic.vault.id": vault_id, "anthropic.vault.credential.id": credentialID }
           })
@@ -54053,7 +54179,7 @@ var init_credentials = __esm({
             ["auth", "mcp_server_url"],
             ["auth", "refresh", "token_endpoint"]
           ],
-          __span: startApiCallSpan(this._client, "anthropic.vaults.credentials.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.vaults.credentials.update", options, {
             route: "/v1/vaults/{vault_id}/credentials/{credential_id}",
             attributes: { "anthropic.vault.id": vault_id, "anthropic.vault.credential.id": credentialID }
           })
@@ -54089,7 +54215,7 @@ var init_credentials = __esm({
             ["data", "auth", "mcp_server_url"],
             ["data", "auth", "refresh", "token_endpoint"]
           ],
-          __span: startApiCallSpan(this._client, "anthropic.vaults.credentials.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.vaults.credentials.list", options, {
             route: "/v1/vaults/{vault_id}/credentials",
             queryParams: ["include_archived", "limit", "page"],
             attributes: { "anthropic.vault.id": vaultID }
@@ -54120,7 +54246,7 @@ var init_credentials = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.vaults.credentials.delete", options, {
+          __span: startAPICallSpan(this._client, "anthropic.vaults.credentials.delete", options, {
             route: "/v1/vaults/{vault_id}/credentials/{credential_id}",
             attributes: { "anthropic.vault.id": vault_id, "anthropic.vault.credential.id": credentialID }
           })
@@ -54154,7 +54280,7 @@ var init_credentials = __esm({
             ["auth", "mcp_server_url"],
             ["auth", "refresh", "token_endpoint"]
           ],
-          __span: startApiCallSpan(this._client, "anthropic.vaults.credentials.archive", options, {
+          __span: startAPICallSpan(this._client, "anthropic.vaults.credentials.archive", options, {
             route: "/v1/vaults/{vault_id}/credentials/{credential_id}/archive",
             attributes: { "anthropic.vault.id": vault_id, "anthropic.vault.credential.id": credentialID }
           })
@@ -54184,7 +54310,7 @@ var init_credentials = __esm({
             options?.headers
           ]),
           __qualifiers: { beta: "true" },
-          __span: startApiCallSpan(this._client, "anthropic.vaults.credentials.mcp_oauth_validate", options, {
+          __span: startAPICallSpan(this._client, "anthropic.vaults.credentials.mcp_oauth_validate", options, {
             route: "/v1/vaults/{vault_id}/credentials/{credential_id}/mcp_oauth_validate",
             attributes: { "anthropic.vault.id": vault_id, "anthropic.vault.credential.id": credentialID }
           })
@@ -54235,7 +54361,7 @@ var init_vaults = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.vaults.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.vaults.create", options, {
               route: "/v1/vaults",
               createdIDAttribute: "anthropic.vault.id"
             })
@@ -54264,7 +54390,7 @@ var init_vaults = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.vaults.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.vaults.retrieve", options, {
               route: "/v1/vaults/{vault_id}",
               attributes: { "anthropic.vault.id": vaultID }
             })
@@ -54295,7 +54421,7 @@ var init_vaults = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.vaults.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.vaults.update", options, {
               route: "/v1/vaults/{vault_id}",
               attributes: { "anthropic.vault.id": vaultID }
             })
@@ -54325,7 +54451,7 @@ var init_vaults = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.vaults.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.vaults.list", options, {
               route: "/v1/vaults",
               queryParams: ["include_archived", "limit", "page"]
             })
@@ -54354,7 +54480,7 @@ var init_vaults = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.vaults.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.vaults.delete", options, {
               route: "/v1/vaults/{vault_id}",
               attributes: { "anthropic.vault.id": vaultID }
             })
@@ -54383,7 +54509,7 @@ var init_vaults = __esm({
               options?.headers
             ]),
             __qualifiers: { beta: "true" },
-            __span: startApiCallSpan(this._client, "anthropic.vaults.archive", options, {
+            __span: startAPICallSpan(this._client, "anthropic.vaults.archive", options, {
               route: "/v1/vaults/{vault_id}/archive",
               attributes: { "anthropic.vault.id": vaultID }
             })
@@ -55298,6 +55424,18 @@ var init_BetaToolRunner = __esm({
           __classPrivateFieldSet(this, _BetaToolRunner_toolResponse, void 0, "f");
           const toolRunnerSpan = guardTracing(__classPrivateFieldGet(this, _BetaToolRunner_thread, "f")._client, () => startToolRunnerSpan(__classPrivateFieldGet(this, _BetaToolRunner_thread, "f")._client, this.params, __classPrivateFieldGet(this, _BetaToolRunner_options, "f").openTelemetry?.conversationId));
           __classPrivateFieldSet(this, _BetaToolRunner_toolRunnerOtelContext, toolRunnerSpan && trace.setSpan(contextManager().active(), toolRunnerSpan), "f");
+          let failedReply;
+          const fail = (error63) => {
+            if (toolRunnerSpan) {
+              guardTracing(__classPrivateFieldGet(this, _BetaToolRunner_thread, "f")._client, () => setErrorStatus(toolRunnerSpan, error63));
+            }
+            __classPrivateFieldSet(this, _BetaToolRunner_consumed, false, "f");
+            __classPrivateFieldSet(this, _BetaToolRunner_messagesWithoutReply, void 0, "f");
+            __classPrivateFieldGet(this, _BetaToolRunner_completion, "f").promise.catch(() => {
+            });
+            __classPrivateFieldGet(this, _BetaToolRunner_completion, "f").reject(error63);
+            __classPrivateFieldSet(this, _BetaToolRunner_completion, promiseWithResolvers(), "f");
+          };
           try {
             while (true) {
               try {
@@ -55357,6 +55495,7 @@ var init_BetaToolRunner = __esm({
                   break;
                 }
               } finally {
+                failedReply = __classPrivateFieldGet(this, _BetaToolRunner_stream, "f")?.ended && __classPrivateFieldGet(this, _BetaToolRunner_stream, "f").errored && !__classPrivateFieldGet(this, _BetaToolRunner_stream, "f").aborted ? __classPrivateFieldGet(this, _BetaToolRunner_message, "f") : void 0;
                 __classPrivateFieldGet(this, _BetaToolRunner_stream, "f")?.abort();
                 __classPrivateFieldSet(this, _BetaToolRunner_stream, void 0, "f");
               }
@@ -55368,17 +55507,21 @@ var init_BetaToolRunner = __esm({
             __classPrivateFieldGet(this, _BetaToolRunner_completion, "f").resolve(await __classPrivateFieldGet(this, _BetaToolRunner_message, "f"));
             guardTracing(__classPrivateFieldGet(this, _BetaToolRunner_thread, "f")._client, () => toolRunnerSpan?.setStatus({ code: SpanStatusCode.OK }));
           } catch (error63) {
-            if (toolRunnerSpan) {
-              guardTracing(__classPrivateFieldGet(this, _BetaToolRunner_thread, "f")._client, () => setErrorStatus(toolRunnerSpan, error63));
-            }
-            __classPrivateFieldSet(this, _BetaToolRunner_consumed, false, "f");
-            __classPrivateFieldSet(this, _BetaToolRunner_messagesWithoutReply, void 0, "f");
-            __classPrivateFieldGet(this, _BetaToolRunner_completion, "f").promise.catch(() => {
-            });
-            __classPrivateFieldGet(this, _BetaToolRunner_completion, "f").reject(error63);
-            __classPrivateFieldSet(this, _BetaToolRunner_completion, promiseWithResolvers(), "f");
+            failedReply = void 0;
+            fail(error63);
             throw error63;
           } finally {
+            if (failedReply) {
+              try {
+                await failedReply;
+              } catch (error63) {
+                if (__classPrivateFieldGet(this, _BetaToolRunner_mutated, "f") && __classPrivateFieldGet(this, _BetaToolRunner_messagesWithoutReply, "f")) {
+                  __classPrivateFieldSet(this, _BetaToolRunner_lastStopReason, null, "f");
+                  __classPrivateFieldGet(this, _BetaToolRunner_thread, "f")._state.setMessages(__classPrivateFieldGet(this, _BetaToolRunner_messagesWithoutReply, "f"));
+                }
+                fail(error63);
+              }
+            }
             guardTracing(__classPrivateFieldGet(this, _BetaToolRunner_thread, "f")._client, () => toolRunnerSpan?.end());
             __classPrivateFieldSet(this, _BetaToolRunner_toolRunnerOtelContext, void 0, "f");
           }
@@ -55496,6 +55639,9 @@ var init_BetaToolRunner = __esm({
         /**
          * Wait for the async iterator to complete. This works even if the async iterator hasn't yet started, and
          * will wait for an instance to start and go to completion.
+         *
+         * The promise rejects if the run fails, which includes leaving the loop over a stream that has failed. The
+         * runner can then be iterated again, and a later `done()` call returns the promise for that next run.
          *
          * @returns A promise that resolves to the final BetaMessage when the iterator completes
          *
@@ -56065,7 +56211,7 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
             stream: modifiedParams.stream ?? false,
             __qualifiers: { beta: "true" }
           };
-          const call = this._client._tracer && startApiCallSpan(this._client, "anthropic.messages.create", options, messagesCreateSpanSettings(this._client, request2));
+          const call = this._client._tracer && startAPICallSpan(this._client, "anthropic.messages.create", options, messagesCreateSpanSettings(this._client, request2));
           recordMessagesCreateRequest(this._client, call, body);
           const promise2 = this._client.post("/v1/messages", {
             ...request2,
@@ -56083,10 +56229,10 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
          * @example
          * ```ts
          * const message = await client.beta.messages.parse({
-         *   model: 'claude-3-5-sonnet-20241022',
+         *   model: 'claude-sonnet-5-5',
          *   max_tokens: 1024,
          *   messages: [{ role: 'user', content: 'What is 2+2?' }],
-         *   output_format: zodOutputFormat(z.object({ answer: z.number() }), 'math'),
+         *   output_format: zodOutputFormat(z.object({ answer: z.number() })),
          * });
          *
          * console.log(message.parsed_output?.answer); // 4
@@ -56126,6 +56272,7 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
          * @throws {CompactionSignatureInvalidError}
          * @throws {CompactionToolChangesMismatchError}
          * @throws {DocumentTextLimitExceededError}
+         * @throws {BetaMCPServerNameInvalidError}
          * @throws {MediaProcessingFailedError}
          * @throws {OrganizationOnHoldError}
          * @throws {OrganizationURLFetchDisabledError}
@@ -56165,7 +56312,7 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
           };
           return this._client.post("/v1/messages/count_tokens", {
             ...request2,
-            __span: startApiCallSpan(this._client, "anthropic.messages.count_tokens", options, {
+            __span: startAPICallSpan(this._client, "anthropic.messages.count_tokens", options, {
               route: "/v1/messages/count_tokens",
               request: request2
             })
@@ -56235,7 +56382,7 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
 });
 
 // node_modules/@anthropic-ai/sdk/resources/beta/beta.mjs
-var BetaCMEKNotApprovedError, BetaCMEKNotRuledOutError, BetaCMEKOperationUnsupportedError, BetaExternalKeyNotFoundError, BetaExternalKeyProviderMismatchError, BetaGCPProjectNotVerifiedError, BetaOrganizationNotEnrolledInBetaError, BetaRegionNotSupportedError, BetaRequestBodyTimeoutError, BetaStorageNotApprovedError, BetaUnsupportedCharsetError, BetaIPNotInAllowedRangeError, BetaRemoteSessionsNotEnabledError, BetaGCPProjectControlledByAnotherOrganizationError, BetaStorageInUseError, Beta;
+var BetaCMEKNotApprovedError, BetaCMEKNotRuledOutError, BetaCMEKOperationUnsupportedError, BetaExternalKeyNotFoundError, BetaExternalKeyProviderMismatchError, BetaGCPProjectNotVerifiedError, BetaMCPServerNameInvalidError, BetaOrganizationNotEnrolledInBetaError, BetaRegionNotSupportedError, BetaRequestBodyTimeoutError, BetaStorageNotApprovedError, BetaIPNotInAllowedRangeError, BetaRemoteSessionsNotEnabledError, BetaGCPProjectControlledByAnotherOrganizationError, BetaStorageInUseError, Beta;
 var init_beta3 = __esm({
   "node_modules/@anthropic-ai/sdk/resources/beta/beta.mjs"() {
     init_resource();
@@ -56310,6 +56457,12 @@ var init_beta3 = __esm({
       BetaGCPProjectNotVerifiedError2._errorName = "BetaGCPProjectNotVerifiedError";
       return BetaGCPProjectNotVerifiedError2;
     })();
+    BetaMCPServerNameInvalidError = /* @__PURE__ */ (() => {
+      class BetaMCPServerNameInvalidError2 extends BadRequestError {
+      }
+      BetaMCPServerNameInvalidError2._errorName = "BetaMCPServerNameInvalidError";
+      return BetaMCPServerNameInvalidError2;
+    })();
     BetaOrganizationNotEnrolledInBetaError = /* @__PURE__ */ (() => {
       class BetaOrganizationNotEnrolledInBetaError2 extends BadRequestError {
       }
@@ -56333,12 +56486,6 @@ var init_beta3 = __esm({
       }
       BetaStorageNotApprovedError2._errorName = "BetaStorageNotApprovedError";
       return BetaStorageNotApprovedError2;
-    })();
-    BetaUnsupportedCharsetError = /* @__PURE__ */ (() => {
-      class BetaUnsupportedCharsetError2 extends BadRequestError {
-      }
-      BetaUnsupportedCharsetError2._errorName = "BetaUnsupportedCharsetError";
-      return BetaUnsupportedCharsetError2;
     })();
     BetaIPNotInAllowedRangeError = /* @__PURE__ */ (() => {
       class BetaIPNotInAllowedRangeError2 extends PermissionDeniedError {
@@ -56393,11 +56540,11 @@ var init_beta3 = __esm({
       Beta2.BetaExternalKeyNotFoundError = BetaExternalKeyNotFoundError;
       Beta2.BetaExternalKeyProviderMismatchError = BetaExternalKeyProviderMismatchError;
       Beta2.BetaGCPProjectNotVerifiedError = BetaGCPProjectNotVerifiedError;
+      Beta2.BetaMCPServerNameInvalidError = BetaMCPServerNameInvalidError;
       Beta2.BetaOrganizationNotEnrolledInBetaError = BetaOrganizationNotEnrolledInBetaError;
       Beta2.BetaRegionNotSupportedError = BetaRegionNotSupportedError;
       Beta2.BetaRequestBodyTimeoutError = BetaRequestBodyTimeoutError;
       Beta2.BetaStorageNotApprovedError = BetaStorageNotApprovedError;
-      Beta2.BetaUnsupportedCharsetError = BetaUnsupportedCharsetError;
       Beta2.BetaIPNotInAllowedRangeError = BetaIPNotInAllowedRangeError;
       Beta2.BetaRemoteSessionsNotEnabledError = BetaRemoteSessionsNotEnabledError;
       Beta2.BetaGCPProjectControlledByAnotherOrganizationError = BetaGCPProjectControlledByAnotherOrganizationError;
@@ -56454,7 +56601,7 @@ function startMessagesStreamSpan2(client, body, options) {
   if (!client._tracer)
     return void 0;
   const headers = messagesCreateHeaders2(body, options);
-  return startApiCallSpan(client, "anthropic.messages.create", options, messagesCreateSpanSettings(client, { body, headers, stream: true }));
+  return startAPICallSpan(client, "anthropic.messages.create", options, messagesCreateSpanSettings(client, { body, headers, stream: true }));
 }
 var init_messages_request = __esm({
   "node_modules/@anthropic-ai/sdk/lib/internal/messages-request.mjs"() {
@@ -57101,6 +57248,7 @@ var init_MessageStream = __esm({
           const pushQueue = [];
           const readQueue = [];
           let done = false;
+          let pendingError;
           this.on("_rawEvent", (event) => {
             const reader = readQueue.shift();
             if (reader) {
@@ -57125,6 +57273,9 @@ var init_MessageStream = __esm({
           });
           this.on("error", (err2) => {
             done = true;
+            if (!readQueue.length) {
+              pendingError = err2;
+            }
             for (const reader of readQueue) {
               reader.reject(err2);
             }
@@ -57133,6 +57284,11 @@ var init_MessageStream = __esm({
           return {
             next: async () => {
               if (!pushQueue.length) {
+                if (pendingError) {
+                  const error63 = pendingError;
+                  pendingError = void 0;
+                  throw error63;
+                }
                 if (done) {
                   return { value: void 0, done: true };
                 }
@@ -57216,7 +57372,7 @@ var init_batches2 = __esm({
             },
             options?.headers
           ]),
-          __span: startApiCallSpan(this._client, "anthropic.messages.batches.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.messages.batches.create", options, {
             route: "/v1/messages/batches",
             // A request without `requests` is for the API to refuse, not for this line to throw on.
             attributes: { "anthropic.message.batch.request_count": body.requests?.length },
@@ -57250,7 +57406,7 @@ var init_batches2 = __esm({
             { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
             options?.headers
           ]),
-          __span: startApiCallSpan(this._client, "anthropic.messages.batches.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.messages.batches.retrieve", options, {
             route: "/v1/messages/batches/{message_batch_id}",
             attributes: { "anthropic.message.batch.id": messageBatchID }
           })
@@ -57283,7 +57439,7 @@ var init_batches2 = __esm({
             { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
             options?.headers
           ]),
-          __span: startApiCallSpan(this._client, "anthropic.messages.batches.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.messages.batches.list", options, {
             route: "/v1/messages/batches",
             queryParams: ["after_id", "before_id", "limit"]
           })
@@ -57315,7 +57471,7 @@ var init_batches2 = __esm({
             { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
             options?.headers
           ]),
-          __span: startApiCallSpan(this._client, "anthropic.messages.batches.delete", options, {
+          __span: startAPICallSpan(this._client, "anthropic.messages.batches.delete", options, {
             route: "/v1/messages/batches/{message_batch_id}",
             attributes: { "anthropic.message.batch.id": messageBatchID }
           })
@@ -57353,7 +57509,7 @@ var init_batches2 = __esm({
             { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
             options?.headers
           ]),
-          __span: startApiCallSpan(this._client, "anthropic.messages.batches.cancel", options, {
+          __span: startAPICallSpan(this._client, "anthropic.messages.batches.cancel", options, {
             route: "/v1/messages/batches/{message_batch_id}/cancel",
             attributes: { "anthropic.message.batch.id": messageBatchID }
           })
@@ -57400,7 +57556,7 @@ var init_batches2 = __esm({
           ]),
           stream: true,
           __binaryResponse: true,
-          __span: startApiCallSpan(this._client, "anthropic.messages.batches.results", options, {
+          __span: startAPICallSpan(this._client, "anthropic.messages.batches.results", options, {
             route: "/v1/messages/batches/{message_batch_id}/results",
             attributes: { "anthropic.message.batch.id": messageBatchID }
           })
@@ -57579,7 +57735,7 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
             headers: messagesCreateHeaders2(params, options),
             stream: params.stream ?? false
           };
-          const call = this._client._tracer && startApiCallSpan(this._client, "anthropic.messages.create", options, messagesCreateSpanSettings(this._client, request2));
+          const call = this._client._tracer && startAPICallSpan(this._client, "anthropic.messages.create", options, messagesCreateSpanSettings(this._client, request2));
           recordMessagesCreateRequest(this._client, call, body);
           const promise2 = this._client.post("/v1/messages", {
             ...request2,
@@ -57693,7 +57849,7 @@ Please migrate to a newer model. Visit https://docs.anthropic.com/en/docs/resour
           };
           return this._client.post("/v1/messages/count_tokens", {
             ...request2,
-            __span: startApiCallSpan(this._client, "anthropic.messages.count_tokens", options, {
+            __span: startAPICallSpan(this._client, "anthropic.messages.count_tokens", options, {
               route: "/v1/messages/count_tokens",
               request: request2
             })
@@ -57763,7 +57919,7 @@ var init_api_keys2 = __esm({
         retrieve(apiKeyID, options) {
           return this._client.get(path`/v1/organizations/api_keys/${apiKeyID}`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.api_keys.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.api_keys.retrieve", options, {
               route: "/v1/organizations/api_keys/{api_key_id}",
               attributes: { "anthropic.organization.api_key.id": apiKeyID }
             })
@@ -57789,7 +57945,7 @@ var init_api_keys2 = __esm({
           return this._client.post(path`/v1/organizations/api_keys/${apiKeyID}`, {
             body,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.api_keys.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.api_keys.update", options, {
               route: "/v1/organizations/api_keys/{api_key_id}",
               attributes: { "anthropic.organization.api_key.id": apiKeyID }
             })
@@ -57810,9 +57966,40 @@ var init_api_keys2 = __esm({
           return this._client.getAPIList("/v1/organizations/api_keys", Page, {
             query,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.api_keys.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.api_keys.list", options, {
               route: "/v1/organizations/api_keys",
-              queryParams: ["after_id", "before_id", "created_by_user_id", "limit", "status", "workspace_id"]
+              queryParams: [
+                "after_id",
+                "before_id",
+                "created_by_user_id",
+                "key_types",
+                "limit",
+                "principal_ids",
+                "status",
+                "workspace_id"
+              ]
+            })
+          });
+        }
+        /**
+         * Only an Admin API key can be deleted. Archive any other API key instead.
+         *
+         * Requires an API key that acts as a user or service account.
+         *
+         * @throws {SandboxEgressRestrictedError}
+         *
+         * @example
+         * ```ts
+         * const deletedAPIKey =
+         *   await client.organization.apiKeys.delete('api_key_id');
+         * ```
+         */
+        delete(apiKeyID, options) {
+          return this._client.delete(path`/v1/organizations/api_keys/${apiKeyID}`, {
+            ...options,
+            __span: startAPICallSpan(this._client, "anthropic.organization.api_keys.delete", options, {
+              route: "/v1/organizations/api_keys/{api_key_id}",
+              attributes: { "anthropic.organization.api_key.id": apiKeyID }
             })
           });
         }
@@ -57856,7 +58043,7 @@ var init_compliance_settings2 = __esm({
         retrieve(options) {
           return this._client.get("/v1/organizations/compliance_settings", {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.compliance_settings.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.compliance_settings.retrieve", options, {
               route: "/v1/organizations/compliance_settings"
             })
           });
@@ -57893,7 +58080,7 @@ var init_compliance_settings2 = __esm({
           return this._client.post("/v1/organizations/compliance_settings", {
             body,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.compliance_settings.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.compliance_settings.update", options, {
               route: "/v1/organizations/compliance_settings"
             })
           });
@@ -57962,7 +58149,7 @@ var init_external_keys2 = __esm({
           return this._client.post("/v1/organizations/external_keys", {
             body,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.external_keys.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.external_keys.create", options, {
               route: "/v1/organizations/external_keys",
               createdIDAttribute: "anthropic.organization.external_key.id"
             })
@@ -57982,7 +58169,7 @@ var init_external_keys2 = __esm({
         retrieve(externalKeyID, options) {
           return this._client.get(path`/v1/organizations/external_keys/${externalKeyID}`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.external_keys.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.external_keys.retrieve", options, {
               route: "/v1/organizations/external_keys/{external_key_id}",
               attributes: { "anthropic.organization.external_key.id": externalKeyID }
             })
@@ -58011,7 +58198,7 @@ var init_external_keys2 = __esm({
           return this._client.post(path`/v1/organizations/external_keys/${externalKeyID}`, {
             body,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.external_keys.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.external_keys.update", options, {
               route: "/v1/organizations/external_keys/{external_key_id}",
               attributes: { "anthropic.organization.external_key.id": externalKeyID }
             })
@@ -58035,7 +58222,7 @@ var init_external_keys2 = __esm({
           return this._client.getAPIList("/v1/organizations/external_keys", PageCursor, {
             query,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.external_keys.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.external_keys.list", options, {
               route: "/v1/organizations/external_keys",
               queryParams: ["limit", "page"]
             })
@@ -58060,7 +58247,7 @@ var init_external_keys2 = __esm({
         delete(externalKeyID, options) {
           return this._client.delete(path`/v1/organizations/external_keys/${externalKeyID}`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.external_keys.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.external_keys.delete", options, {
               route: "/v1/organizations/external_keys/{external_key_id}",
               attributes: { "anthropic.organization.external_key.id": externalKeyID }
             })
@@ -58087,7 +58274,7 @@ var init_external_keys2 = __esm({
         validate(externalKeyID, options) {
           return this._client.post(path`/v1/organizations/external_keys/${externalKeyID}/validate`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.external_keys.validate", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.external_keys.validate", options, {
               route: "/v1/organizations/external_keys/{external_key_id}/validate",
               attributes: { "anthropic.organization.external_key.id": externalKeyID }
             })
@@ -58168,7 +58355,7 @@ var init_invites2 = __esm({
           return this._client.post("/v1/organizations/invites", {
             body,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.invites.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.invites.create", options, {
               route: "/v1/organizations/invites",
               createdIDAttribute: "anthropic.organization.invite.id"
             })
@@ -58186,7 +58373,7 @@ var init_invites2 = __esm({
         retrieve(inviteID, options) {
           return this._client.get(path`/v1/organizations/invites/${inviteID}`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.invites.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.invites.retrieve", options, {
               route: "/v1/organizations/invites/{invite_id}",
               attributes: { "anthropic.organization.invite.id": inviteID }
             })
@@ -58207,7 +58394,7 @@ var init_invites2 = __esm({
           return this._client.getAPIList("/v1/organizations/invites", Page, {
             query,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.invites.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.invites.list", options, {
               route: "/v1/organizations/invites",
               queryParams: ["after_id", "before_id", "email", "limit", "roles", "statuses"]
             })
@@ -58228,7 +58415,7 @@ var init_invites2 = __esm({
         delete(inviteID, options) {
           return this._client.delete(path`/v1/organizations/invites/${inviteID}`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.invites.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.invites.delete", options, {
               route: "/v1/organizations/invites/{invite_id}",
               attributes: { "anthropic.organization.invite.id": inviteID }
             })
@@ -58241,6 +58428,249 @@ var init_invites2 = __esm({
       Invites3.InviteAlreadyExistsError = InviteAlreadyExistsError;
       return Invites3;
     })();
+  }
+});
+
+// node_modules/@anthropic-ai/sdk/resources/organization/plugin-marketplaces.mjs
+var PluginMarketplaces2;
+var init_plugin_marketplaces2 = __esm({
+  "node_modules/@anthropic-ai/sdk/resources/organization/plugin-marketplaces.mjs"() {
+    init_resource();
+    init_pagination();
+    init_tracing();
+    init_uploads();
+    init_path();
+    PluginMarketplaces2 = class extends APIResource {
+      /**
+       * Retrieve a plugin marketplace by ID.
+       *
+       * **Accepted credentials:** an Admin API key with the `read:plugins` or
+       * `read:org_audit` scope, or a Compliance Access Key with the
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
+       *
+       * **Rate limit:** 300 requests per minute for the organization the key was created
+       * in (the parent organization, if the key has no organization of its own), shared
+       * by all Plugins API `GET` and validation requests.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
+       *
+       * @example
+       * ```ts
+       * const pluginMarketplace =
+       *   await client.organization.pluginMarketplaces.retrieve(
+       *     'marketplace_id',
+       *   );
+       * ```
+       */
+      retrieve(marketplaceID, query = {}, options) {
+        return this._client.get(path`/v1/organizations/plugin_marketplaces/${marketplaceID}`, {
+          query,
+          ...options,
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugin_marketplaces.retrieve", options, {
+            route: "/v1/organizations/plugin_marketplaces/{marketplace_id}",
+            queryParams: ["organization_id"],
+            attributes: { "anthropic.organization.plugin_marketplace.id": marketplaceID }
+          })
+        });
+      }
+      /**
+       * Set the default installation setting of one of the organization's own plugin
+       * marketplaces. Every Plugin in it without a setting of its own gets this default
+       * as its organization-wide setting, including Plugins added later.
+       *
+       * Pass it as `default_installation_preference`. A member's personal marketplace
+       * cannot be updated here (403).
+       *
+       * **Accepted credentials:** an Admin API key with the `write:plugins` scope.
+       *
+       * **Rate limit:** 60 requests per minute per organization, shared by all Plugins
+       * API requests that create, change, or delete something.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
+       *
+       * @throws {SandboxEgressRestrictedError}
+       *
+       * @example
+       * ```ts
+       * const pluginMarketplace =
+       *   await client.organization.pluginMarketplaces.update(
+       *     'marketplace_id',
+       *     { default_installation_preference: 'available' },
+       *   );
+       * ```
+       */
+      update(marketplaceID, body, options) {
+        return this._client.post(path`/v1/organizations/plugin_marketplaces/${marketplaceID}`, {
+          body,
+          ...options,
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugin_marketplaces.update", options, {
+            route: "/v1/organizations/plugin_marketplaces/{marketplace_id}",
+            attributes: { "anthropic.organization.plugin_marketplace.id": marketplaceID }
+          })
+        });
+      }
+      /**
+       * List the plugin marketplaces Plugins live in, newest first: the organization's
+       * own and its members' personal ones.
+       *
+       * Plugin marketplaces are created, connected to a repository and deleted in
+       * claude.ai, not through this API. The organization's library marketplace, the
+       * organization-owned `manual` marketplace that uploads go to when no marketplace
+       * is named, is created the first time something is put in it and is listed from
+       * then on.
+       *
+       * **Accepted credentials:** an Admin API key with the `read:plugins` or
+       * `read:org_audit` scope, or a Compliance Access Key with the
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
+       *
+       * **Rate limit:** 300 requests per minute for the organization the key was created
+       * in (the parent organization, if the key has no organization of its own), shared
+       * by all Plugins API `GET` and validation requests.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
+       *
+       * @example
+       * ```ts
+       * // Automatically fetches more pages as needed.
+       * for await (const pluginMarketplace of client.organization.pluginMarketplaces.list()) {
+       *   // ...
+       * }
+       * ```
+       */
+      list(query = {}, options) {
+        return this._client.getAPIList("/v1/organizations/plugin_marketplaces", PageCursor, {
+          query,
+          ...options,
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugin_marketplaces.list", options, {
+            route: "/v1/organizations/plugin_marketplaces",
+            queryParams: ["limit", "organization_id", "owner_type", "page", "source"]
+          })
+        });
+      }
+      /**
+       * Check whether a plugin marketplace, uploaded as a `.zip` of the marketplace
+       * directory, would synchronize into claude.ai, without connecting or storing it.
+       *
+       * To check a public GitHub repository instead, use Validate Plugin Marketplace
+       * Repository.
+       *
+       * The report says whether `marketplace.json` is well-formed, which plugins a
+       * synchronization would skip and why, and which plugins have warnings. An archive
+       * that cannot be read as a marketplace is reported, not refused: the response is a
+       * report with `valid: false`. Plugin sources outside the marketplace are fetched
+       * anonymously from GitHub, so a private one is reported as not found or as needing
+       * a GitHub sign-in; a source on any other host is not fetched here, and the report
+       * notes that it will be checked when the marketplace actually synchronizes.
+       *
+       * Nothing is recorded on the Compliance API activity feed.
+       *
+       * For a worked example, see
+       * [Validate marketplace content](/docs/en/manage-claude/plugins-api#validate-marketplace-content)
+       * in the Plugins API guide.
+       *
+       * **Accepted credentials:** an Admin API key with the `read:plugins` or
+       * `write:plugins` scope; `read:org_audit` and `read:compliance_org_data` do not
+       * grant it.
+       *
+       * **Rate limit:** 10 requests per minute per organization, shared by both
+       * validation endpoints. Each request also counts toward the 300 per minute that
+       * Plugins API `GET` requests share.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
+       *
+       * @throws {UnsupportedCharsetError}
+       * @throws {SandboxEgressRestrictedError}
+       *
+       * @example
+       * ```ts
+       * const pluginMarketplaceValidationReport =
+       *   await client.organization.pluginMarketplaces.validateArchive(
+       *     { archive: fs.createReadStream('path/to/file') },
+       *   );
+       * ```
+       */
+      validateArchive(body, options) {
+        return this._client.post("/v1/organizations/plugin_marketplaces/validate_archive", multipartFormRequestOptions({
+          body,
+          ...options,
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugin_marketplaces.validate_archive", options, { route: "/v1/organizations/plugin_marketplaces/validate_archive" })
+        }, this._client));
+      }
+      /**
+       * Check whether a plugin marketplace held in a public GitHub repository would
+       * synchronize into claude.ai, without connecting or storing it.
+       *
+       * To check a `.zip` of the marketplace directory instead, use Validate Plugin
+       * Marketplace Archive.
+       *
+       * The report says whether `marketplace.json` is well-formed, which plugins a
+       * synchronization would skip and why, and which plugins have warnings. A
+       * repository that is missing, private, or has no such branch or commit is
+       * reported, not refused: the response is a report with `valid: false`. Plugin
+       * sources outside the marketplace are fetched anonymously from GitHub, so a
+       * private one is reported as not found or as needing a GitHub sign-in; a source on
+       * any other host is not fetched here, and the report notes that it will be checked
+       * when the marketplace actually synchronizes.
+       *
+       * Nothing is recorded on the Compliance API activity feed.
+       *
+       * For a worked example, see
+       * [Validate marketplace content](/docs/en/manage-claude/plugins-api#validate-marketplace-content)
+       * in the Plugins API guide.
+       *
+       * **Accepted credentials:** an Admin API key with the `read:plugins` or
+       * `write:plugins` scope; `read:org_audit` and `read:compliance_org_data` do not
+       * grant it.
+       *
+       * **Rate limit:** 10 requests per minute per organization, shared by both
+       * validation endpoints. Each request also counts toward the 300 per minute that
+       * Plugins API `GET` requests share.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
+       *
+       * @throws {SandboxEgressRestrictedError}
+       *
+       * @example
+       * ```ts
+       * const pluginMarketplaceValidationReport =
+       *   await client.organization.pluginMarketplaces.validateRepository(
+       *     {
+       *       repository_url:
+       *         'https://github.com/example-org/example-marketplace',
+       *     },
+       *   );
+       * ```
+       */
+      validateRepository(body, options) {
+        return this._client.post("/v1/organizations/plugin_marketplaces/validate_repository", {
+          body,
+          ...options,
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugin_marketplaces.validate_repository", options, { route: "/v1/organizations/plugin_marketplaces/validate_repository" })
+        });
+      }
+    };
   }
 });
 
@@ -58274,7 +58704,7 @@ var init_rate_limits3 = __esm({
         return this._client.getAPIList("/v1/organizations/rate_limits", PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.rate_limits.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.rate_limits.list", options, {
             route: "/v1/organizations/rate_limits",
             queryParams: ["group_type", "limit", "model", "page"]
           })
@@ -58313,7 +58743,7 @@ var init_users3 = __esm({
         retrieve(userID, options) {
           return this._client.get(path`/v1/organizations/users/${userID}`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.users.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.users.retrieve", options, {
               route: "/v1/organizations/users/{user_id}",
               attributes: { "anthropic.organization.user.id": userID }
             })
@@ -58336,7 +58766,7 @@ var init_users3 = __esm({
           return this._client.post(path`/v1/organizations/users/${userID}`, {
             body,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.users.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.users.update", options, {
               route: "/v1/organizations/users/{user_id}",
               attributes: { "anthropic.organization.user.id": userID }
             })
@@ -58357,7 +58787,7 @@ var init_users3 = __esm({
           return this._client.getAPIList("/v1/organizations/users", Page, {
             query,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.users.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.users.list", options, {
               route: "/v1/organizations/users",
               queryParams: ["after_id", "before_id", "email", "limit", "roles"]
             })
@@ -58381,7 +58811,7 @@ var init_users3 = __esm({
         remove(userID, options) {
           return this._client.delete(path`/v1/organizations/users/${userID}`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.users.remove", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.users.remove", options, {
               route: "/v1/organizations/users/{user_id}",
               attributes: { "anthropic.organization.user.id": userID }
             })
@@ -58424,7 +58854,7 @@ var init_artifacts2 = __esm({
         return this._client.getAPIList("/v1/organizations/analytics/artifacts", PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.artifacts.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.artifacts.list", options, {
             route: "/v1/organizations/analytics/artifacts",
             queryParams: ["date", "filter", "group_by", "limit", "page"]
           })
@@ -58465,7 +58895,7 @@ var init_connectors3 = __esm({
         return this._client.getAPIList("/v1/organizations/analytics/connectors", PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.connectors.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.connectors.list", options, {
             route: "/v1/organizations/analytics/connectors",
             queryParams: [
               "date",
@@ -58534,7 +58964,7 @@ var init_plugins4 = __esm({
         return this._client.getAPIList("/v1/organizations/analytics/plugins", PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.plugins.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.plugins.list", options, {
             route: "/v1/organizations/analytics/plugins",
             queryParams: [
               "date",
@@ -58584,7 +59014,7 @@ var init_skills4 = __esm({
         return this._client.getAPIList("/v1/organizations/analytics/skills", PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.skills.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.skills.list", options, {
             route: "/v1/organizations/analytics/skills",
             queryParams: [
               "date",
@@ -58640,7 +59070,7 @@ var init_summaries2 = __esm({
         return this._client.getAPIList("/v1/organizations/analytics/summaries", PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.summaries.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.summaries.list", options, {
             route: "/v1/organizations/analytics/summaries",
             queryParams: ["ending_date", "filter", "limit", "page", "starting_date"]
           })
@@ -58679,7 +59109,7 @@ var init_users4 = __esm({
         return this._client.getAPIList("/v1/organizations/analytics/users", PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.users.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.users.list", options, {
             route: "/v1/organizations/analytics/users",
             queryParams: [
               "date",
@@ -58729,7 +59159,7 @@ var init_projects5 = __esm({
         return this._client.getAPIList("/v1/organizations/analytics/apps/chat/projects", PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.analytics.apps.chat.projects.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.analytics.apps.chat.projects.list", options, {
             route: "/v1/organizations/analytics/apps/chat/projects",
             queryParams: [
               "date",
@@ -58876,7 +59306,7 @@ var init_issuers2 = __esm({
         return this._client.post("/v1/organizations/federation_issuers", {
           body,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.issuers.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.issuers.create", options, {
             route: "/v1/organizations/federation_issuers",
             createdIDAttribute: "anthropic.organization.federation_issuer.id"
           })
@@ -58901,7 +59331,7 @@ var init_issuers2 = __esm({
       retrieve(federationIssuerID, options) {
         return this._client.get(path`/v1/organizations/federation_issuers/${federationIssuerID}`, {
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.issuers.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.issuers.retrieve", options, {
             route: "/v1/organizations/federation_issuers/{federation_issuer_id}",
             attributes: { "anthropic.organization.federation_issuer.id": federationIssuerID }
           })
@@ -58936,7 +59366,7 @@ var init_issuers2 = __esm({
         return this._client.post(path`/v1/organizations/federation_issuers/${federationIssuerID}`, {
           body,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.issuers.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.issuers.update", options, {
             route: "/v1/organizations/federation_issuers/{federation_issuer_id}",
             attributes: { "anthropic.organization.federation_issuer.id": federationIssuerID }
           })
@@ -58964,7 +59394,7 @@ var init_issuers2 = __esm({
         return this._client.getAPIList("/v1/organizations/federation_issuers", PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.issuers.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.issuers.list", options, {
             route: "/v1/organizations/federation_issuers",
             queryParams: ["include_archived", "limit", "page"]
           })
@@ -58996,7 +59426,7 @@ var init_issuers2 = __esm({
       archive(federationIssuerID, options) {
         return this._client.post(path`/v1/organizations/federation_issuers/${federationIssuerID}/archive`, {
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.issuers.archive", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.issuers.archive", options, {
             route: "/v1/organizations/federation_issuers/{federation_issuer_id}/archive",
             attributes: { "anthropic.organization.federation_issuer.id": federationIssuerID }
           })
@@ -59043,7 +59473,7 @@ var init_workspaces5 = __esm({
         return this._client.getAPIList(path`/v1/organizations/federation_rules/${federationRuleID}/workspaces`, PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.workspaces.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.workspaces.list", options, {
             route: "/v1/organizations/federation_rules/{federation_rule_id}/workspaces",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.organization.federation_rule.id": federationRuleID }
@@ -59081,7 +59511,7 @@ var init_workspaces5 = __esm({
         return this._client.post(path`/v1/organizations/federation_rules/${federationRuleID}/workspaces`, {
           body,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.workspaces.add", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.workspaces.add", options, {
             route: "/v1/organizations/federation_rules/{federation_rule_id}/workspaces",
             attributes: { "anthropic.organization.federation_rule.id": federationRuleID },
             createdIDAttribute: "anthropic.organization.federation_rule.workspace.id",
@@ -59116,7 +59546,7 @@ var init_workspaces5 = __esm({
         const { federation_rule_id } = params;
         return this._client.delete(path`/v1/organizations/federation_rules/${federation_rule_id}/workspaces/${workspaceID}`, {
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.workspaces.remove", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.workspaces.remove", options, {
             route: "/v1/organizations/federation_rules/{federation_rule_id}/workspaces/{workspace_id}",
             attributes: {
               "anthropic.organization.federation_rule.id": federation_rule_id,
@@ -59187,7 +59617,7 @@ var init_rules2 = __esm({
           return this._client.post("/v1/organizations/federation_rules", {
             body,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.create", options, {
               route: "/v1/organizations/federation_rules",
               createdIDAttribute: "anthropic.organization.federation_rule.id"
             })
@@ -59212,7 +59642,7 @@ var init_rules2 = __esm({
         retrieve(federationRuleID, options) {
           return this._client.get(path`/v1/organizations/federation_rules/${federationRuleID}`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.retrieve", options, {
               route: "/v1/organizations/federation_rules/{federation_rule_id}",
               attributes: { "anthropic.organization.federation_rule.id": federationRuleID }
             })
@@ -59256,7 +59686,7 @@ var init_rules2 = __esm({
           return this._client.post(path`/v1/organizations/federation_rules/${federationRuleID}`, {
             body,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.update", options, {
               route: "/v1/organizations/federation_rules/{federation_rule_id}",
               attributes: { "anthropic.organization.federation_rule.id": federationRuleID }
             })
@@ -59285,7 +59715,7 @@ var init_rules2 = __esm({
           return this._client.getAPIList("/v1/organizations/federation_rules", PageCursor, {
             query,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.list", options, {
               route: "/v1/organizations/federation_rules",
               queryParams: ["include_archived", "issuer_id", "limit", "page"]
             })
@@ -59319,7 +59749,7 @@ var init_rules2 = __esm({
         archive(federationRuleID, options) {
           return this._client.post(path`/v1/organizations/federation_rules/${federationRuleID}/archive`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.federation.rules.archive", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.federation.rules.archive", options, {
               route: "/v1/organizations/federation_rules/{federation_rule_id}/archive",
               attributes: { "anthropic.organization.federation_rule.id": federationRuleID }
             })
@@ -59356,6 +59786,788 @@ var init_federation2 = __esm({
   }
 });
 
+// node_modules/@anthropic-ai/sdk/resources/organization/plugins/installation-settings.mjs
+var InstallationSettings2;
+var init_installation_settings2 = __esm({
+  "node_modules/@anthropic-ai/sdk/resources/organization/plugins/installation-settings.mjs"() {
+    init_resource();
+    init_pagination();
+    init_tracing();
+    init_path();
+    InstallationSettings2 = class extends APIResource {
+      /**
+       * Set or change an organization-owned Plugin's installation setting for the whole
+       * organization or for one RBAC Group.
+       *
+       * Writing the value a target already holds of its own changes nothing.
+       *
+       * A member-owned Plugin has shares instead of installation settings, so this path
+       * returns 404 for one.
+       *
+       * Send a Plugin's installation-setting writes one at a time. If several writes for
+       * the same Plugin arrive at the same time, the server handles them one after
+       * another and can answer some of them with `503` instead of applying them. That
+       * `503` carries `x-should-retry: true`, and the write is safe to repeat: wait a
+       * second or two, then send it again.
+       *
+       * **Accepted credentials:** an Admin API key with the `write:plugins` scope.
+       *
+       * **Rate limit:** 60 requests per minute per organization, shared by all Plugins
+       * API requests that create, change, or delete something.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
+       *
+       * @throws {SandboxEgressRestrictedError}
+       *
+       * @example
+       * ```ts
+       * const pluginInstallationSetting =
+       *   await client.organization.plugins.installationSettings.update(
+       *     'target',
+       *     {
+       *       plugin_id: 'plugin_id',
+       *       installation_preference: 'required',
+       *     },
+       *   );
+       * ```
+       */
+      update(target, params, options) {
+        const { plugin_id, ...body } = params;
+        return this._client.post(path`/v1/organizations/plugins/${plugin_id}/installation_settings/${target}`, {
+          body,
+          ...options,
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.installation_settings.update", options, {
+            route: "/v1/organizations/plugins/{plugin_id}/installation_settings/{target}",
+            attributes: {
+              "anthropic.organization.plugin.id": plugin_id,
+              "anthropic.organization.plugin.installation_setting.id": target
+            }
+          })
+        });
+      }
+      /**
+       * List an organization-owned Plugin's installation settings, which say which
+       * members it is for, most recently created first.
+       *
+       * The list holds the Plugin's own organization-wide setting (absent while the
+       * Plugin inherits its marketplace's default) and each RBAC Group's own setting. A
+       * member-owned Plugin has shares instead, so this path returns 404 for one.
+       *
+       * **Accepted credentials:** an Admin API key with the `read:plugins` or
+       * `read:org_audit` scope, or a Compliance Access Key with the
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
+       *
+       * **Rate limit:** 300 requests per minute for the organization the key was created
+       * in (the parent organization, if the key has no organization of its own), shared
+       * by all Plugins API `GET` and validation requests.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
+       *
+       * @example
+       * ```ts
+       * // Automatically fetches more pages as needed.
+       * for await (const pluginInstallationSetting of client.organization.plugins.installationSettings.list(
+       *   'plugin_id',
+       * )) {
+       *   // ...
+       * }
+       * ```
+       */
+      list(pluginID, query = {}, options) {
+        return this._client.getAPIList(path`/v1/organizations/plugins/${pluginID}/installation_settings`, PageCursor, {
+          query,
+          ...options,
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.installation_settings.list", options, {
+            route: "/v1/organizations/plugins/{plugin_id}/installation_settings",
+            queryParams: ["limit", "organization_id", "page", "target_type"],
+            attributes: { "anthropic.organization.plugin.id": pluginID }
+          })
+        });
+      }
+      /**
+       * Remove an organization-owned Plugin's own installation setting for the whole
+       * organization or for one RBAC Group.
+       *
+       * Removing the `organization` target returns the Plugin to its marketplace's
+       * default installation setting and leaves the groups' settings in place. Removing
+       * a group's setting makes the group's members fall back to the Plugin's
+       * organization-wide setting or to the settings of their other groups.
+       *
+       * A target that holds no setting of its own returns 404 (a Plugin that already
+       * inherits its marketplace's default holds no `organization` setting), and so does
+       * a member-owned Plugin.
+       *
+       * A removal counts as one of the Plugin's installation-setting writes: send all of
+       * those writes one at a time. If several arrive for the same Plugin at the same
+       * time, the server handles them one after another and can answer some of them with
+       * `503` and `x-should-retry: true` instead of applying them; wait a second or two
+       * and send the removal again. A `404` on the repeat means the setting is already
+       * gone.
+       *
+       * **Accepted credentials:** an Admin API key with the `write:plugins` scope.
+       *
+       * **Rate limit:** 60 requests per minute per organization, shared by all Plugins
+       * API requests that create, change, or delete something.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
+       *
+       * @throws {SandboxEgressRestrictedError}
+       *
+       * @example
+       * ```ts
+       * const deletedPluginInstallationSetting =
+       *   await client.organization.plugins.installationSettings.remove(
+       *     'target',
+       *     { plugin_id: 'plugin_id' },
+       *   );
+       * ```
+       */
+      remove(target, params, options) {
+        const { plugin_id } = params;
+        return this._client.delete(path`/v1/organizations/plugins/${plugin_id}/installation_settings/${target}`, {
+          ...options,
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.installation_settings.remove", options, {
+            route: "/v1/organizations/plugins/{plugin_id}/installation_settings/{target}",
+            attributes: {
+              "anthropic.organization.plugin.id": plugin_id,
+              "anthropic.organization.plugin.installation_setting.id": target
+            }
+          })
+        });
+      }
+    };
+  }
+});
+
+// node_modules/@anthropic-ai/sdk/resources/organization/plugins/shares.mjs
+var Shares2;
+var init_shares2 = __esm({
+  "node_modules/@anthropic-ai/sdk/resources/organization/plugins/shares.mjs"() {
+    init_resource();
+    init_pagination();
+    init_tracing();
+    init_path();
+    Shares2 = class extends APIResource {
+      /**
+       * List the shares the owner of a member-owned Plugin has given — to every member
+       * of the organization, to an RBAC Group, or to one member — most recently granted
+       * first.
+       *
+       * Shares are read-only in this API: members give and withdraw them in claude.ai.
+       * The Plugin's `owner` gave each share listed. An organization-owned Plugin has
+       * installation settings instead of shares, so this path returns 404 for one.
+       *
+       * **Accepted credentials:** an Admin API key with the `read:plugins` or
+       * `read:org_audit` scope, or a Compliance Access Key with the
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
+       *
+       * **Rate limit:** 300 requests per minute for the organization the key was created
+       * in (the parent organization, if the key has no organization of its own), shared
+       * by all Plugins API `GET` and validation requests.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
+       *
+       * @example
+       * ```ts
+       * // Automatically fetches more pages as needed.
+       * for await (const pluginShare of client.organization.plugins.shares.list(
+       *   'plugin_id',
+       * )) {
+       *   // ...
+       * }
+       * ```
+       */
+      list(pluginID, query = {}, options) {
+        return this._client.getAPIList(path`/v1/organizations/plugins/${pluginID}/shares`, PageCursor, {
+          query,
+          ...options,
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.shares.list", options, {
+            route: "/v1/organizations/plugins/{plugin_id}/shares",
+            queryParams: ["limit", "organization_id", "page", "target_type"],
+            attributes: { "anthropic.organization.plugin.id": pluginID }
+          })
+        });
+      }
+    };
+  }
+});
+
+// node_modules/@anthropic-ai/sdk/resources/organization/plugins/versions.mjs
+var Versions4;
+var init_versions4 = __esm({
+  "node_modules/@anthropic-ai/sdk/resources/organization/plugins/versions.mjs"() {
+    init_resource();
+    init_pagination();
+    init_headers();
+    init_tracing();
+    init_uploads();
+    init_path();
+    Versions4 = class extends APIResource {
+      /**
+       * Add a version to an organization-owned Plugin by uploading the new version's
+       * files; it becomes the version served to members unless the Plugin's served
+       * version has been pinned.
+       *
+       * The upload is the same `multipart/form-data` as creating a Plugin: the version's
+       * files (`files`, each part sent as `files[]`) and optional `release_notes`. The
+       * uploaded manifest's `name` must equal the Plugin's `name`. Returns the stored
+       * version; read the Plugin back to see which version it serves.
+       *
+       * Only a Plugin in a `manual` marketplace takes uploads; a Plugin synchronized
+       * from a repository gets its versions from the repository. When the Plugin is in
+       * the organization's library marketplace, a version that adds a skill with the
+       * name of an organization skill that this API does not list is refused with a 409:
+       * `error_code` `skill_name_taken`, with that name in `details.skill_name`. A 503
+       * with `error_code` `registration_pending` means the version was stored but is not
+       * yet usable; a later version create on the Plugin completes it.
+       *
+       * For a worked example, see
+       * [Create a version](/docs/en/manage-claude/plugins-api#create-a-version) in the
+       * Plugins API guide.
+       *
+       * **Accepted credentials:** an Admin API key with the `write:plugins` scope.
+       *
+       * **Rate limit:** 60 requests per minute per organization, shared by all Plugins
+       * API requests that create, change, or delete something.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
+       *
+       * @throws {CMEKKeyDisabledError}
+       * @throws {CMEKKeyNetworkBlockedError}
+       * @throws {UnsupportedCharsetError}
+       * @throws {SandboxEgressRestrictedError}
+       * @throws {SkillNameTakenError}
+       * @throws {RegistrationPendingError}
+       *
+       * @example
+       * ```ts
+       * const pluginVersion =
+       *   await client.organization.plugins.versions.create(
+       *     'plugin_id',
+       *     { files: [fs.createReadStream('path/to/file')] },
+       *   );
+       * ```
+       */
+      create(pluginID, body, options) {
+        return this._client.post(path`/v1/organizations/plugins/${pluginID}/versions`, multipartFormRequestOptions({
+          body,
+          ...options,
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.versions.create", options, {
+            route: "/v1/organizations/plugins/{plugin_id}/versions",
+            attributes: { "anthropic.organization.plugin.id": pluginID },
+            createdIDAttribute: "anthropic.organization.plugin.version.id"
+          })
+        }, this._client));
+      }
+      /**
+       * Retrieve one version of a Plugin by its ID, or the Plugin's newest version.
+       *
+       * **Accepted credentials:** an Admin API key with the `read:plugins` or
+       * `read:org_audit` scope, or a Compliance Access Key with the
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
+       *
+       * **Rate limit:** 300 requests per minute for the organization the key was created
+       * in (the parent organization, if the key has no organization of its own), shared
+       * by all Plugins API `GET` and validation requests.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
+       *
+       * @example
+       * ```ts
+       * const pluginVersion =
+       *   await client.organization.plugins.versions.retrieve(
+       *     'version',
+       *     { plugin_id: 'plugin_id' },
+       *   );
+       * ```
+       */
+      retrieve(version2, params, options) {
+        const { plugin_id, ...query } = params;
+        return this._client.get(path`/v1/organizations/plugins/${plugin_id}/versions/${version2}`, {
+          query,
+          ...options,
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.versions.retrieve", options, {
+            route: "/v1/organizations/plugins/{plugin_id}/versions/{version}",
+            queryParams: ["organization_id"],
+            attributes: {
+              "anthropic.organization.plugin.id": plugin_id,
+              "anthropic.organization.plugin.version.id": version2
+            }
+          })
+        });
+      }
+      /**
+       * List a Plugin's versions, newest first.
+       *
+       * The first item of the first page is the version the Plugin's `latest_version_id`
+       * refers to.
+       *
+       * **Accepted credentials:** an Admin API key with the `read:plugins` or
+       * `read:org_audit` scope, or a Compliance Access Key with the
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
+       *
+       * **Rate limit:** 300 requests per minute for the organization the key was created
+       * in (the parent organization, if the key has no organization of its own), shared
+       * by all Plugins API `GET` and validation requests.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
+       *
+       * @example
+       * ```ts
+       * // Automatically fetches more pages as needed.
+       * for await (const pluginVersion of client.organization.plugins.versions.list(
+       *   'plugin_id',
+       * )) {
+       *   // ...
+       * }
+       * ```
+       */
+      list(pluginID, query = {}, options) {
+        return this._client.getAPIList(path`/v1/organizations/plugins/${pluginID}/versions`, PageCursor, {
+          query,
+          ...options,
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.versions.list", options, {
+            route: "/v1/organizations/plugins/{plugin_id}/versions",
+            queryParams: ["limit", "organization_id", "page"],
+            attributes: { "anthropic.organization.plugin.id": pluginID }
+          })
+        });
+      }
+      /**
+       * Download one version's `.zip` archive, exactly as stored. Downloads of Plugins
+       * from members' personal plugin marketplaces can be recorded on the Compliance API
+       * activity feed.
+       *
+       * The response body is the archive (`Content-Type: application/zip`), sent as an
+       * attachment whose filename is derived from the Plugin's name; name saved files
+       * from the IDs in the request path, since that filename is not unique.
+       *
+       * **Accepted credentials:** an Admin API key with the `read:plugins` or
+       * `read:org_audit` scope, or a Compliance Access Key with the
+       * `read:compliance_org_data` scope. That scope is accepted only while the
+       * Compliance API is enabled.
+       *
+       * Every read scope above (`read:plugins`, `read:org_audit`, and
+       * `read:compliance_org_data`) can download the files of plugins in members'
+       * personal marketplaces, including files that claude.ai's admin settings do not
+       * show, and a `read:org_audit` or `read:compliance_org_data` key created for all
+       * of your parent organization's linked organizations can do this in any
+       * organization under it that has access to this API, by passing `organization_id`.
+       * The Compliance API activity feed can record such a download as a
+       * `claude_plugin_archive_accessed` event, which identifies the key, the plugin,
+       * the version, and the member. It does so only while activity events are captured
+       * for the plugin's organization, and a record is not guaranteed even then. The
+       * files are served whether or not the download is recorded. Downloads of
+       * organization-owned plugins are not recorded.
+       *
+       * **Rate limit:** 300 requests per minute for the organization the key was created
+       * in (the parent organization, if the key has no organization of its own), shared
+       * by all Plugins API `GET` and validation requests.
+       *
+       * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+       * A request without it must send `anthropic-version`. The Plugins API is available
+       * to Claude Enterprise organizations only. It is not available to Claude Platform
+       * (Claude Console) organizations, or to organizations with HIPAA readiness
+       * enabled.
+       *
+       * @throws {CMEKKeyDisabledError}
+       * @throws {CMEKKeyNetworkBlockedError}
+       * @throws {SandboxEgressRestrictedError}
+       *
+       * @example
+       * ```ts
+       * const response =
+       *   await client.organization.plugins.versions.download(
+       *     'version',
+       *     { plugin_id: 'plugin_id' },
+       *   );
+       *
+       * const content = await response.blob();
+       * console.log(content);
+       * ```
+       */
+      download(version2, params, options) {
+        const { plugin_id, ...query } = params;
+        return this._client.get(path`/v1/organizations/plugins/${plugin_id}/versions/${version2}/content`, {
+          query,
+          ...options,
+          headers: buildHeaders([{ Accept: "application/binary" }, options?.headers]),
+          __binaryResponse: true,
+          __span: startAPICallSpan(this._client, "anthropic.organization.plugins.versions.download", options, {
+            route: "/v1/organizations/plugins/{plugin_id}/versions/{version}/content",
+            queryParams: ["organization_id"],
+            attributes: {
+              "anthropic.organization.plugin.id": plugin_id,
+              "anthropic.organization.plugin.version.id": version2
+            }
+          })
+        });
+      }
+    };
+  }
+});
+
+// node_modules/@anthropic-ai/sdk/resources/organization/plugins/plugins.mjs
+var ScanFailedError, PluginNameTakenError, ScanPendingError, RegistrationPendingError, Plugins5;
+var init_plugins5 = __esm({
+  "node_modules/@anthropic-ai/sdk/resources/organization/plugins/plugins.mjs"() {
+    init_resource();
+    init_installation_settings2();
+    init_installation_settings2();
+    init_shares2();
+    init_shares2();
+    init_versions4();
+    init_versions4();
+    init_error();
+    init_pagination();
+    init_tracing();
+    init_uploads();
+    init_path();
+    ScanFailedError = /* @__PURE__ */ (() => {
+      class ScanFailedError2 extends BadRequestError {
+      }
+      ScanFailedError2._errorName = "ScanFailedError";
+      return ScanFailedError2;
+    })();
+    PluginNameTakenError = /* @__PURE__ */ (() => {
+      class PluginNameTakenError2 extends ConflictError {
+      }
+      PluginNameTakenError2._errorName = "PluginNameTakenError";
+      return PluginNameTakenError2;
+    })();
+    ScanPendingError = /* @__PURE__ */ (() => {
+      class ScanPendingError2 extends ConflictError {
+      }
+      ScanPendingError2._errorName = "ScanPendingError";
+      return ScanPendingError2;
+    })();
+    RegistrationPendingError = /* @__PURE__ */ (() => {
+      class RegistrationPendingError2 extends ServiceUnavailableError {
+      }
+      RegistrationPendingError2._errorName = "RegistrationPendingError";
+      return RegistrationPendingError2;
+    })();
+    Plugins5 = /* @__PURE__ */ (() => {
+      class Plugins6 extends APIResource {
+        constructor() {
+          super(...arguments);
+          this.versions = new Versions4(this._client);
+          this.installationSettings = new InstallationSettings2(this._client);
+          this.shares = new Shares2(this._client);
+        }
+        /**
+         * Create an organization-owned Plugin and its first version by uploading the
+         * version's files.
+         *
+         * The upload is `multipart/form-data`: the version's files (`files`, each part
+         * sent as `files[]`), with an optional `marketplace_id` and `release_notes`. The
+         * manifest's `name` becomes the Plugin's `name`, and `display_name`, `description`
+         * and `manifest_version` come from the manifest too.
+         *
+         * `name` may contain lowercase letters (from any alphabet), digits, and hyphens,
+         * up to 64 characters. Uppercase letters, spaces, underscores, and other
+         * punctuation are rejected.
+         *
+         * The `name` must be unique within the marketplace: a name already taken returns a
+         * 409 with `error_code` `plugin_name_taken` and, when a Plugin holds it, that
+         * Plugin's ID in `details.plugin_id`. A Plugin going into the organization's
+         * library marketplace is also refused with a 409 when one of its skills has the
+         * name of an organization skill that this API does not list: `error_code`
+         * `skill_name_taken`, with that name in `details.skill_name`; rename the skill, or
+         * remove the organization skill in claude.ai. A 503 with `error_code`
+         * `registration_pending` means the Plugin and its version were stored (their IDs
+         * are in `details`) but are not yet usable in claude.ai: do not retry the create
+         * (the retry would return `plugin_name_taken`); create a version on the stored
+         * Plugin instead, which completes it.
+         *
+         * For a worked example, see
+         * [Create a plugin](/docs/en/manage-claude/plugins-api#create-a-plugin) in the
+         * Plugins API guide.
+         *
+         * **Accepted credentials:** an Admin API key with the `write:plugins` scope.
+         *
+         * **Rate limit:** 60 requests per minute per organization, shared by all Plugins
+         * API requests that create, change, or delete something.
+         *
+         * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+         * A request without it must send `anthropic-version`. The Plugins API is available
+         * to Claude Enterprise organizations only. It is not available to Claude Platform
+         * (Claude Console) organizations, or to organizations with HIPAA readiness
+         * enabled.
+         *
+         * @throws {CMEKKeyDisabledError}
+         * @throws {CMEKKeyNetworkBlockedError}
+         * @throws {UnsupportedCharsetError}
+         * @throws {SandboxEgressRestrictedError}
+         * @throws {PluginNameTakenError}
+         * @throws {SkillNameTakenError}
+         * @throws {RegistrationPendingError}
+         *
+         * @example
+         * ```ts
+         * const plugin = await client.organization.plugins.create({
+         *   files: [fs.createReadStream('path/to/file')],
+         * });
+         * ```
+         */
+        create(body, options) {
+          return this._client.post("/v1/organizations/plugins", multipartFormRequestOptions({
+            body,
+            ...options,
+            __span: startAPICallSpan(this._client, "anthropic.organization.plugins.create", options, {
+              route: "/v1/organizations/plugins",
+              createdIDAttribute: "anthropic.organization.plugin.id"
+            })
+          }, this._client));
+        }
+        /**
+         * Retrieve a Plugin by ID.
+         *
+         * **Accepted credentials:** an Admin API key with the `read:plugins` or
+         * `read:org_audit` scope, or a Compliance Access Key with the
+         * `read:compliance_org_data` scope. That scope is accepted only while the
+         * Compliance API is enabled.
+         *
+         * **Rate limit:** 300 requests per minute for the organization the key was created
+         * in (the parent organization, if the key has no organization of its own), shared
+         * by all Plugins API `GET` and validation requests.
+         *
+         * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+         * A request without it must send `anthropic-version`. The Plugins API is available
+         * to Claude Enterprise organizations only. It is not available to Claude Platform
+         * (Claude Console) organizations, or to organizations with HIPAA readiness
+         * enabled.
+         *
+         * @example
+         * ```ts
+         * const plugin = await client.organization.plugins.retrieve(
+         *   'plugin_id',
+         * );
+         * ```
+         */
+        retrieve(pluginID, query = {}, options) {
+          return this._client.get(path`/v1/organizations/plugins/${pluginID}`, {
+            query,
+            ...options,
+            __span: startAPICallSpan(this._client, "anthropic.organization.plugins.retrieve", options, {
+              route: "/v1/organizations/plugins/{plugin_id}",
+              queryParams: ["organization_id"],
+              attributes: { "anthropic.organization.plugin.id": pluginID }
+            })
+          });
+        }
+        /**
+         * Change which stored version of an organization-owned Plugin is served to
+         * members, for example to roll back to an earlier one. This pins the served
+         * version: later uploads through this API are stored but no longer change what is
+         * served, and pinning cannot currently be undone, here or in claude.ai.
+         *
+         * A version from claude.ai might still change what is served: see
+         * [Versions and the served version](/docs/en/manage-claude/plugins-api#versions-and-the-served-version)
+         * in the Plugins API guide.
+         *
+         * Pass the version as `served_version_id`: an earlier one to roll back, a later
+         * one to start serving a version that was stored without being served, or the one
+         * already served to pin it without changing what is served. No new version is
+         * created.
+         *
+         * When the organization has content scanning enabled, a version whose
+         * `content_scan.status` is `processing` is refused with a 409 (`error_code`
+         * `scan_pending`; retry once the scan finishes). A version whose
+         * `content_scan.status` is `errored`, or whose `content_scan.assessment` is `fail`
+         * or `unknown`, is refused with a 400 (`error_code` `scan_failed`); a `warn` is
+         * accepted. If the scan outcome cannot be read at that moment, the request fails
+         * with a retryable 503 instead. When the Plugin is in the organization's library
+         * marketplace, a version other than the one served is also refused with a 409 when
+         * it would add a skill with the name of an organization skill that this API does
+         * not list: `error_code` `skill_name_taken`, with that name in
+         * `details.skill_name`. A member-owned Plugin cannot be updated here (403).
+         *
+         * This endpoint does not write installation settings; they are written at
+         * `/v1/organizations/plugins/{plugin_id}/installation_settings/{target}`.
+         *
+         * **Accepted credentials:** an Admin API key with the `write:plugins` scope.
+         *
+         * **Rate limit:** 60 requests per minute per organization, shared by all Plugins
+         * API requests that create, change, or delete something.
+         *
+         * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+         * A request without it must send `anthropic-version`. The Plugins API is available
+         * to Claude Enterprise organizations only. It is not available to Claude Platform
+         * (Claude Console) organizations, or to organizations with HIPAA readiness
+         * enabled.
+         *
+         * @throws {CMEKKeyDisabledError}
+         * @throws {CMEKKeyNetworkBlockedError}
+         * @throws {ScanFailedError}
+         * @throws {SandboxEgressRestrictedError}
+         * @throws {ScanPendingError}
+         * @throws {SkillNameTakenError}
+         *
+         * @example
+         * ```ts
+         * const plugin = await client.organization.plugins.update(
+         *   'plugin_id',
+         *   {
+         *     served_version_id: 'pluginver_01KaZmQpRsTuVwXyZ2b4c6d8',
+         *   },
+         * );
+         * ```
+         */
+        update(pluginID, body, options) {
+          return this._client.post(path`/v1/organizations/plugins/${pluginID}`, {
+            body,
+            ...options,
+            __span: startAPICallSpan(this._client, "anthropic.organization.plugins.update", options, {
+              route: "/v1/organizations/plugins/{plugin_id}",
+              attributes: { "anthropic.organization.plugin.id": pluginID }
+            })
+          });
+        }
+        /**
+         * List the Plugins created under the organization, newest first: those in the
+         * organization's own plugin marketplaces and those in members' personal plugin
+         * marketplaces.
+         *
+         * Plugins in members' personal marketplaces are listed with the same detail as the
+         * organization's own, and their files can be downloaded through the version
+         * archive endpoint. Those downloads can be recorded on the Compliance API activity
+         * feed; the version archive endpoint says when.
+         *
+         * **Accepted credentials:** an Admin API key with the `read:plugins` or
+         * `read:org_audit` scope, or a Compliance Access Key with the
+         * `read:compliance_org_data` scope. That scope is accepted only while the
+         * Compliance API is enabled.
+         *
+         * **Rate limit:** 300 requests per minute for the organization the key was created
+         * in (the parent organization, if the key has no organization of its own), shared
+         * by all Plugins API `GET` and validation requests.
+         *
+         * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+         * A request without it must send `anthropic-version`. The Plugins API is available
+         * to Claude Enterprise organizations only. It is not available to Claude Platform
+         * (Claude Console) organizations, or to organizations with HIPAA readiness
+         * enabled.
+         *
+         * @example
+         * ```ts
+         * // Automatically fetches more pages as needed.
+         * for await (const plugin of client.organization.plugins.list()) {
+         *   // ...
+         * }
+         * ```
+         */
+        list(query = {}, options) {
+          return this._client.getAPIList("/v1/organizations/plugins", PageCursor, {
+            query,
+            ...options,
+            __span: startAPICallSpan(this._client, "anthropic.organization.plugins.list", options, {
+              route: "/v1/organizations/plugins",
+              queryParams: [
+                "created_at[gt]",
+                "created_at[gte]",
+                "created_at[lt]",
+                "created_at[lte]",
+                "limit",
+                "marketplace_id",
+                "organization_id",
+                "owner_type",
+                "owner_user_id",
+                "page"
+              ]
+            })
+          });
+        }
+        /**
+         * Permanently delete a Plugin and every version it holds, exactly as when an
+         * administrator deletes it in claude.ai. The Plugin may belong to the organization
+         * or to a member, including a member who has since left the organization. Do not
+         * delete a Plugin only because your pipeline did not create it: a member or an
+         * administrator might have added it in claude.ai.
+         *
+         * An organization-owned Plugin's installation settings go with it; a member-owned
+         * Plugin's shares are withdrawn and its owner no longer has it.
+         *
+         * To take an organization-owned Plugin out of use reversibly, set its
+         * organization-wide installation setting to `not_available` instead (and remove or
+         * change any group settings, which override it for their members). Only a Plugin
+         * in a `manual` marketplace can be deleted here; one synchronized from a
+         * repository is removed by removing it from the repository (400).
+         *
+         * **Accepted credentials:** an Admin API key with the `write:plugins` scope.
+         *
+         * **Rate limit:** 60 requests per minute per organization, shared by all Plugins
+         * API requests that create, change, or delete something.
+         *
+         * The `anthropic-beta: ce-plugins-2026-09-01` header is accepted but not required.
+         * A request without it must send `anthropic-version`. The Plugins API is available
+         * to Claude Enterprise organizations only. It is not available to Claude Platform
+         * (Claude Console) organizations, or to organizations with HIPAA readiness
+         * enabled.
+         *
+         * @throws {CMEKKeyDisabledError}
+         * @throws {SandboxEgressRestrictedError}
+         *
+         * @example
+         * ```ts
+         * const deletedPlugin =
+         *   await client.organization.plugins.delete('plugin_id');
+         * ```
+         */
+        delete(pluginID, options) {
+          return this._client.delete(path`/v1/organizations/plugins/${pluginID}`, {
+            ...options,
+            __span: startAPICallSpan(this._client, "anthropic.organization.plugins.delete", options, {
+              route: "/v1/organizations/plugins/{plugin_id}",
+              attributes: { "anthropic.organization.plugin.id": pluginID }
+            })
+          });
+        }
+      }
+      Plugins6.ScanFailedError = ScanFailedError;
+      Plugins6.PluginNameTakenError = PluginNameTakenError;
+      Plugins6.ScanPendingError = ScanPendingError;
+      Plugins6.RegistrationPendingError = RegistrationPendingError;
+      Plugins6.Versions = Versions4;
+      Plugins6.InstallationSettings = InstallationSettings2;
+      Plugins6.Shares = Shares2;
+      return Plugins6;
+    })();
+  }
+});
+
 // node_modules/@anthropic-ai/sdk/resources/organization/rbac-groups/members.mjs
 var Members3;
 var init_members3 = __esm({
@@ -59384,7 +60596,7 @@ var init_members3 = __esm({
         return this._client.getAPIList(path`/v1/organizations/rbac_groups/${rbacGroupID}/members`, PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.members.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.members.list", options, {
             route: "/v1/organizations/rbac_groups/{rbac_group_id}/members",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.organization.rbac_group.id": rbacGroupID }
@@ -59414,7 +60626,7 @@ var init_members3 = __esm({
         return this._client.post(path`/v1/organizations/rbac_groups/${rbacGroupID}/members`, {
           body,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.members.add", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.members.add", options, {
             route: "/v1/organizations/rbac_groups/{rbac_group_id}/members",
             attributes: { "anthropic.organization.rbac_group.id": rbacGroupID },
             createdIDAttribute: "anthropic.organization.rbac_group.member.id",
@@ -59445,7 +60657,7 @@ var init_members3 = __esm({
         const { rbac_group_id } = params;
         return this._client.delete(path`/v1/organizations/rbac_groups/${rbac_group_id}/members/${userID}`, {
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.members.remove", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.members.remove", options, {
             route: "/v1/organizations/rbac_groups/{rbac_group_id}/members/{user_id}",
             attributes: {
               "anthropic.organization.rbac_group.id": rbac_group_id,
@@ -59507,7 +60719,7 @@ var init_rbac_groups3 = __esm({
           return this._client.post("/v1/organizations/rbac_groups", {
             body,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.create", options, {
               route: "/v1/organizations/rbac_groups",
               createdIDAttribute: "anthropic.organization.rbac_group.id"
             })
@@ -59529,7 +60741,7 @@ var init_rbac_groups3 = __esm({
         retrieve(rbacGroupID, options) {
           return this._client.get(path`/v1/organizations/rbac_groups/${rbacGroupID}`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.retrieve", options, {
               route: "/v1/organizations/rbac_groups/{rbac_group_id}",
               attributes: { "anthropic.organization.rbac_group.id": rbacGroupID }
             })
@@ -59556,7 +60768,7 @@ var init_rbac_groups3 = __esm({
           return this._client.post(path`/v1/organizations/rbac_groups/${rbacGroupID}`, {
             body,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.update", options, {
               route: "/v1/organizations/rbac_groups/{rbac_group_id}",
               attributes: { "anthropic.organization.rbac_group.id": rbacGroupID }
             })
@@ -59579,7 +60791,7 @@ var init_rbac_groups3 = __esm({
           return this._client.getAPIList("/v1/organizations/rbac_groups", PageCursor, {
             query,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.list", options, {
               route: "/v1/organizations/rbac_groups",
               queryParams: ["limit", "page"]
             })
@@ -59606,7 +60818,7 @@ var init_rbac_groups3 = __esm({
         delete(rbacGroupID, options) {
           return this._client.delete(path`/v1/organizations/rbac_groups/${rbacGroupID}`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.rbac_groups.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.rbac_groups.delete", options, {
               route: "/v1/organizations/rbac_groups/{rbac_group_id}",
               attributes: { "anthropic.organization.rbac_group.id": rbacGroupID }
             })
@@ -59653,7 +60865,7 @@ var init_permissions2 = __esm({
         return this._client.getAPIList(path`/v1/organizations/rbac_roles/${rbacRoleID}/permissions`, PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.rbac_roles.permissions.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.rbac_roles.permissions.list", options, {
             route: "/v1/organizations/rbac_roles/{rbac_role_id}/permissions",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.organization.rbac_role.id": rbacRoleID }
@@ -59700,7 +60912,7 @@ var init_rbac_roles3 = __esm({
         retrieve(rbacRoleID, options) {
           return this._client.get(path`/v1/organizations/rbac_roles/${rbacRoleID}`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.rbac_roles.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.rbac_roles.retrieve", options, {
               route: "/v1/organizations/rbac_roles/{rbac_role_id}",
               attributes: { "anthropic.organization.rbac_role.id": rbacRoleID }
             })
@@ -59726,7 +60938,7 @@ var init_rbac_roles3 = __esm({
           return this._client.getAPIList("/v1/organizations/rbac_roles", PageCursor, {
             query,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.rbac_roles.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.rbac_roles.list", options, {
               route: "/v1/organizations/rbac_roles",
               queryParams: ["limit", "page"]
             })
@@ -59782,7 +60994,7 @@ var init_workspaces6 = __esm({
         return this._client.getAPIList(path`/v1/organizations/service_accounts/${serviceAccountID}/workspaces`, PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.workspaces.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.workspaces.list", options, {
             route: "/v1/organizations/service_accounts/{service_account_id}/workspaces",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.organization.service_account.id": serviceAccountID }
@@ -59821,7 +61033,7 @@ var init_workspaces6 = __esm({
         return this._client.post(path`/v1/organizations/service_accounts/${serviceAccountID}/workspaces`, {
           body,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.workspaces.add", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.workspaces.add", options, {
             route: "/v1/organizations/service_accounts/{service_account_id}/workspaces",
             attributes: { "anthropic.organization.service_account.id": serviceAccountID },
             createdIDAttribute: "anthropic.organization.service_account.workspace.id",
@@ -59860,7 +61072,7 @@ var init_workspaces6 = __esm({
         const { service_account_id } = params;
         return this._client.delete(path`/v1/organizations/service_accounts/${service_account_id}/workspaces/${workspaceID}`, {
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.workspaces.remove", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.workspaces.remove", options, {
             route: "/v1/organizations/service_accounts/{service_account_id}/workspaces/{workspace_id}",
             attributes: {
               "anthropic.organization.service_account.id": service_account_id,
@@ -59918,7 +61130,7 @@ var init_service_accounts3 = __esm({
           return this._client.post("/v1/organizations/service_accounts", {
             body,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.create", options, {
               route: "/v1/organizations/service_accounts",
               createdIDAttribute: "anthropic.organization.service_account.id"
             })
@@ -59943,7 +61155,7 @@ var init_service_accounts3 = __esm({
         retrieve(serviceAccountID, options) {
           return this._client.get(path`/v1/organizations/service_accounts/${serviceAccountID}`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.retrieve", options, {
               route: "/v1/organizations/service_accounts/{service_account_id}",
               attributes: { "anthropic.organization.service_account.id": serviceAccountID }
             })
@@ -59977,7 +61189,7 @@ var init_service_accounts3 = __esm({
           return this._client.post(path`/v1/organizations/service_accounts/${serviceAccountID}`, {
             body,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.update", options, {
               route: "/v1/organizations/service_accounts/{service_account_id}",
               attributes: { "anthropic.organization.service_account.id": serviceAccountID }
             })
@@ -60007,7 +61219,7 @@ var init_service_accounts3 = __esm({
           return this._client.getAPIList("/v1/organizations/service_accounts", PageCursor, {
             query,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.list", options, {
               route: "/v1/organizations/service_accounts",
               queryParams: ["include_archived", "limit", "page"]
             })
@@ -60040,7 +61252,7 @@ var init_service_accounts3 = __esm({
         archive(serviceAccountID, options) {
           return this._client.post(path`/v1/organizations/service_accounts/${serviceAccountID}/archive`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.service_accounts.archive", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.service_accounts.archive", options, {
               route: "/v1/organizations/service_accounts/{service_account_id}/archive",
               attributes: { "anthropic.organization.service_account.id": serviceAccountID }
             })
@@ -60083,7 +61295,7 @@ var init_effective2 = __esm({
         return this._client.getAPIList("/v1/organizations/spend_limits/effective", PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.spend_limits.effective.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.spend_limits.effective.list", options, {
             route: "/v1/organizations/spend_limits/effective",
             queryParams: ["limit", "page", "period", "user_ids"]
           })
@@ -60119,7 +61331,7 @@ var init_increase_requests2 = __esm({
       retrieve(spendLimitIncreaseRequestID, options) {
         return this._client.get(path`/v1/organizations/spend_limit_increase_requests/${spendLimitIncreaseRequestID}`, {
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.retrieve", options, {
             route: "/v1/organizations/spend_limit_increase_requests/{spend_limit_increase_request_id}",
             attributes: {
               "anthropic.organization.spend_limit_increase_request.id": spendLimitIncreaseRequestID
@@ -60145,7 +61357,7 @@ var init_increase_requests2 = __esm({
         return this._client.getAPIList("/v1/organizations/spend_limit_increase_requests", PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.list", options, {
             route: "/v1/organizations/spend_limit_increase_requests",
             queryParams: ["actor_ids", "limit", "page", "status"]
           })
@@ -60173,7 +61385,7 @@ var init_increase_requests2 = __esm({
         return this._client.post(path`/v1/organizations/spend_limit_increase_requests/${spendLimitIncreaseRequestID}/approve`, {
           body,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.approve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.approve", options, {
             route: "/v1/organizations/spend_limit_increase_requests/{spend_limit_increase_request_id}/approve",
             attributes: {
               "anthropic.organization.spend_limit_increase_request.id": spendLimitIncreaseRequestID
@@ -60202,7 +61414,7 @@ var init_increase_requests2 = __esm({
         return this._client.post(path`/v1/organizations/spend_limit_increase_requests/${spendLimitIncreaseRequestID}/deny`, {
           body,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.deny", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.spend_limits.increase_requests.deny", options, {
             route: "/v1/organizations/spend_limit_increase_requests/{spend_limit_increase_request_id}/deny",
             attributes: {
               "anthropic.organization.spend_limit_increase_request.id": spendLimitIncreaseRequestID
@@ -60238,6 +61450,316 @@ var init_spend_limits2 = __esm({
   }
 });
 
+// node_modules/@anthropic-ai/sdk/resources/organization/telemetry-destinations/workspaces.mjs
+var Workspaces7;
+var init_workspaces7 = __esm({
+  "node_modules/@anthropic-ai/sdk/resources/organization/telemetry-destinations/workspaces.mjs"() {
+    init_resource();
+    init_pagination();
+    init_tracing();
+    init_path();
+    Workspaces7 = class extends APIResource {
+      /**
+       * List the workspaces on a destination's workspace list, newest entry first.
+       *
+       * A destination whose `workspaces.type` is `all` doesn't have a list, so its page
+       * is empty. The list includes archived workspaces.
+       *
+       * See the
+       * [OpenTelemetry export guide](https://platform.claude.com/docs/en/manage-claude/opentelemetry/api#choose-workspaces-for-a-destination)
+       * to learn more about choosing the workspaces of a destination.
+       *
+       * @example
+       * ```ts
+       * // Automatically fetches more pages as needed.
+       * for await (const telemetryDestinationWorkspace of client.organization.telemetryDestinations.workspaces.list(
+       *   'destination_id',
+       * )) {
+       *   // ...
+       * }
+       * ```
+       */
+      list(destinationID, query = {}, options) {
+        return this._client.getAPIList(path`/v1/organizations/telemetry_destinations/${destinationID}/workspaces`, PageCursor, {
+          query,
+          ...options,
+          __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.workspaces.list", options, {
+            route: "/v1/organizations/telemetry_destinations/{destination_id}/workspaces",
+            queryParams: ["limit", "page"],
+            attributes: { "anthropic.organization.telemetry_destination.id": destinationID }
+          })
+        });
+      }
+      /**
+       * Add one workspace to a destination's workspace list.
+       *
+       * Under `include` the workspace's spans start going to the destination. Under
+       * `exclude` they stop. A list holds at most 1,000 workspaces.
+       *
+       * Adding a workspace that is already on the list changes nothing and returns the
+       * existing entry. An archived workspace that isn't on the list yet can't be added.
+       * A destination whose `workspaces.type` is `all` doesn't have a list, so the API
+       * returns 400. To change which workspaces such a destination covers, update its
+       * `workspaces`.
+       *
+       * See the
+       * [OpenTelemetry export guide](https://platform.claude.com/docs/en/manage-claude/opentelemetry/api#choose-workspaces-for-a-destination)
+       * to learn more about choosing the workspaces of a destination.
+       *
+       * @example
+       * ```ts
+       * const telemetryDestinationWorkspace =
+       *   await client.organization.telemetryDestinations.workspaces.add(
+       *     'workspace_id',
+       *     { destination_id: 'destination_id' },
+       *   );
+       * ```
+       */
+      add(workspaceID, params, options) {
+        const { destination_id } = params;
+        return this._client.post(path`/v1/organizations/telemetry_destinations/${destination_id}/workspaces/${workspaceID}`, {
+          ...options,
+          __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.workspaces.add", options, {
+            route: "/v1/organizations/telemetry_destinations/{destination_id}/workspaces/{workspace_id}",
+            attributes: {
+              "anthropic.organization.telemetry_destination.id": destination_id,
+              "anthropic.organization.telemetry_destination.workspace.id": workspaceID
+            }
+          })
+        });
+      }
+      /**
+       * Remove one workspace from a destination's workspace list.
+       *
+       * Under `include` the workspace's spans stop going to the destination. Under
+       * `exclude` they start. An archived workspace can be removed too.
+       *
+       * The API returns 404 when the workspace isn't on the list. A destination whose
+       * `workspaces.type` is `all` doesn't have a list, so the API returns 400.
+       *
+       * See the
+       * [OpenTelemetry export guide](https://platform.claude.com/docs/en/manage-claude/opentelemetry/api#choose-workspaces-for-a-destination)
+       * to learn more about choosing the workspaces of a destination.
+       *
+       * @example
+       * ```ts
+       * const deletedTelemetryDestinationWorkspace =
+       *   await client.organization.telemetryDestinations.workspaces.remove(
+       *     'workspace_id',
+       *     { destination_id: 'destination_id' },
+       *   );
+       * ```
+       */
+      remove(workspaceID, params, options) {
+        const { destination_id } = params;
+        return this._client.delete(path`/v1/organizations/telemetry_destinations/${destination_id}/workspaces/${workspaceID}`, {
+          ...options,
+          __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.workspaces.remove", options, {
+            route: "/v1/organizations/telemetry_destinations/{destination_id}/workspaces/{workspace_id}",
+            attributes: {
+              "anthropic.organization.telemetry_destination.id": destination_id,
+              "anthropic.organization.telemetry_destination.workspace.id": workspaceID
+            }
+          })
+        });
+      }
+    };
+  }
+});
+
+// node_modules/@anthropic-ai/sdk/resources/organization/telemetry-destinations/telemetry-destinations.mjs
+var TelemetryDestinations2;
+var init_telemetry_destinations2 = __esm({
+  "node_modules/@anthropic-ai/sdk/resources/organization/telemetry-destinations/telemetry-destinations.mjs"() {
+    init_resource();
+    init_workspaces7();
+    init_workspaces7();
+    init_pagination();
+    init_tracing();
+    init_path();
+    TelemetryDestinations2 = /* @__PURE__ */ (() => {
+      class TelemetryDestinations3 extends APIResource {
+        constructor() {
+          super(...arguments);
+          this.workspaces = new Workspaces7(this._client);
+        }
+        /**
+         * Register an OpenTelemetry destination for the organization.
+         *
+         * The destination starts in state `enabled`. An organization can have at most 10
+         * destinations, including disabled ones.
+         *
+         * See the
+         * [OpenTelemetry export guide](https://platform.claude.com/docs/en/manage-claude/opentelemetry/api#add-a-destination)
+         * to learn more about adding a destination.
+         *
+         * @example
+         * ```ts
+         * const telemetryDestination =
+         *   await client.organization.telemetryDestinations.create({
+         *     endpoint_url: 'https://gateway.example.com',
+         *     workspaces: { type: 'all' },
+         *   });
+         * ```
+         */
+        create(body, options) {
+          return this._client.post("/v1/organizations/telemetry_destinations", {
+            body,
+            ...options,
+            __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.create", options, {
+              route: "/v1/organizations/telemetry_destinations",
+              createdIDAttribute: "anthropic.organization.telemetry_destination.id"
+            })
+          });
+        }
+        /**
+         * Read a destination's configuration, state, and most recent delivery results.
+         *
+         * See the
+         * [OpenTelemetry export guide](https://platform.claude.com/docs/en/manage-claude/opentelemetry/api#delivery-and-health)
+         * to learn how the API delivers spans and when it disables a destination.
+         *
+         * @example
+         * ```ts
+         * const telemetryDestination =
+         *   await client.organization.telemetryDestinations.retrieve(
+         *     'destination_id',
+         *   );
+         * ```
+         */
+        retrieve(destinationID, options) {
+          return this._client.get(path`/v1/organizations/telemetry_destinations/${destinationID}`, {
+            ...options,
+            __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.retrieve", options, {
+              route: "/v1/organizations/telemetry_destinations/{destination_id}",
+              attributes: { "anthropic.organization.telemetry_destination.id": destinationID }
+            })
+          });
+        }
+        /**
+         * Change a telemetry destination's settings, its state, or which workspaces it
+         * covers.
+         *
+         * Send at least one field. Omitted fields keep their stored values, except the
+         * registered headers, which a change of the endpoint's hostname or port removes.
+         * Only `display_name`, `traces`, `traces.endpoint_url`, `traces.content_mode`,
+         * `traces.max_content_bytes`, and individual `headers` values accept `null`.
+         *
+         * If another request changes the destination while the update runs, the API
+         * returns a 409 `conflict_error`. Read the destination again, then retry the
+         * update.
+         *
+         * See the
+         * [OpenTelemetry export guide](https://platform.claude.com/docs/en/manage-claude/opentelemetry/api#delivery-and-health)
+         * to learn more about changing a destination.
+         *
+         * @example
+         * ```ts
+         * const telemetryDestination =
+         *   await client.organization.telemetryDestinations.update(
+         *     'destination_id',
+         *     {},
+         *   );
+         * ```
+         */
+        update(destinationID, body, options) {
+          return this._client.post(path`/v1/organizations/telemetry_destinations/${destinationID}`, {
+            body,
+            ...options,
+            __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.update", options, {
+              route: "/v1/organizations/telemetry_destinations/{destination_id}",
+              attributes: { "anthropic.organization.telemetry_destination.id": destinationID }
+            })
+          });
+        }
+        /**
+         * List the organization's destinations, newest first, optionally only those that
+         * cover given workspaces.
+         *
+         * See the
+         * [OpenTelemetry export guide](https://platform.claude.com/docs/en/manage-claude/opentelemetry/api)
+         * to learn more about destinations.
+         *
+         * @example
+         * ```ts
+         * // Automatically fetches more pages as needed.
+         * for await (const telemetryDestination of client.organization.telemetryDestinations.list()) {
+         *   // ...
+         * }
+         * ```
+         */
+        list(query = {}, options) {
+          return this._client.getAPIList("/v1/organizations/telemetry_destinations", PageCursor, {
+            query,
+            ...options,
+            __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.list", options, {
+              route: "/v1/organizations/telemetry_destinations",
+              queryParams: ["limit", "page", "workspace_ids"]
+            })
+          });
+        }
+        /**
+         * Delete a destination and its workspace list.
+         *
+         * The API stops sending spans to the destination. The spans of the workspaces it
+         * covered still go to the other destinations that cover them. A deleted
+         * destination can't be read, listed, or restored.
+         *
+         * See the
+         * [OpenTelemetry export guide](https://platform.claude.com/docs/en/manage-claude/opentelemetry/api#delivery-and-health)
+         * to learn more about managing a destination.
+         *
+         * @example
+         * ```ts
+         * const deletedTelemetryDestination =
+         *   await client.organization.telemetryDestinations.delete(
+         *     'destination_id',
+         *   );
+         * ```
+         */
+        delete(destinationID, options) {
+          return this._client.delete(path`/v1/organizations/telemetry_destinations/${destinationID}`, {
+            ...options,
+            __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.delete", options, {
+              route: "/v1/organizations/telemetry_destinations/{destination_id}",
+              attributes: { "anthropic.organization.telemetry_destination.id": destinationID }
+            })
+          });
+        }
+        /**
+         * Send one test span, named `anthropic.test`, to the destination with its
+         * registered headers, once and without retries, and report the destination's
+         * answer. The response is 200 whether or not the destination answered with a 2xx
+         * status: its `result` has the type `success`, or the type `failure` and the
+         * reason in `error`. The destination's configuration, `state` and
+         * `delivery_health` do not change. A disabled destination can be tested too. Wait
+         * 10 seconds between tests of one destination; a request that comes sooner may be
+         * answered with status 429.
+         *
+         * @example
+         * ```ts
+         * const telemetryDestinationTestResponse =
+         *   await client.organization.telemetryDestinations.test(
+         *     'destination_id',
+         *   );
+         * ```
+         */
+        test(destinationID, options) {
+          return this._client.post(path`/v1/organizations/telemetry_destinations/${destinationID}/test`, {
+            ...options,
+            __span: startAPICallSpan(this._client, "anthropic.organization.telemetry_destinations.test", options, {
+              route: "/v1/organizations/telemetry_destinations/{destination_id}/test",
+              attributes: { "anthropic.organization.telemetry_destination.id": destinationID }
+            })
+          });
+        }
+      }
+      TelemetryDestinations3.Workspaces = Workspaces7;
+      return TelemetryDestinations3;
+    })();
+  }
+});
+
 // node_modules/@anthropic-ai/sdk/resources/organization/workspaces/members.mjs
 var Members4;
 var init_members4 = __esm({
@@ -60263,7 +61785,7 @@ var init_members4 = __esm({
         const { workspace_id } = params;
         return this._client.get(path`/v1/organizations/workspaces/${workspace_id}/members/${userID}`, {
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.members.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.members.retrieve", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/members/{user_id}",
             attributes: {
               "anthropic.organization.workspace.id": workspace_id,
@@ -60295,7 +61817,7 @@ var init_members4 = __esm({
         return this._client.post(path`/v1/organizations/workspaces/${workspace_id}/members/${userID}`, {
           body,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.members.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.members.update", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/members/{user_id}",
             attributes: {
               "anthropic.organization.workspace.id": workspace_id,
@@ -60321,7 +61843,7 @@ var init_members4 = __esm({
         return this._client.getAPIList(path`/v1/organizations/workspaces/${workspaceID}/members`, Page, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.members.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.members.list", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/members",
             queryParams: ["after_id", "before_id", "limit"],
             attributes: { "anthropic.organization.workspace.id": workspaceID }
@@ -60350,7 +61872,7 @@ var init_members4 = __esm({
         return this._client.post(path`/v1/organizations/workspaces/${workspaceID}/members`, {
           body,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.members.add", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.members.add", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/members",
             attributes: { "anthropic.organization.workspace.id": workspaceID },
             createdIDAttribute: "anthropic.organization.workspace.member.id",
@@ -60376,7 +61898,7 @@ var init_members4 = __esm({
         const { workspace_id } = params;
         return this._client.delete(path`/v1/organizations/workspaces/${workspace_id}/members/${userID}`, {
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.members.remove", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.members.remove", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/members/{user_id}",
             attributes: {
               "anthropic.organization.workspace.id": workspace_id,
@@ -60429,7 +61951,7 @@ var init_rate_limits4 = __esm({
         return this._client.post(path`/v1/organizations/workspaces/${workspace_id}/rate_limits/${rateLimitID}`, {
           body,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.rate_limits.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.rate_limits.update", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/rate_limits/{rate_limit_id}",
             attributes: {
               "anthropic.organization.workspace.id": workspace_id,
@@ -60464,7 +61986,7 @@ var init_rate_limits4 = __esm({
         return this._client.getAPIList(path`/v1/organizations/workspaces/${workspaceID}/rate_limits`, PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.rate_limits.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.rate_limits.list", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/rate_limits",
             queryParams: ["group_type", "include_inherited", "limit", "page"],
             attributes: { "anthropic.organization.workspace.id": workspaceID }
@@ -60511,7 +62033,7 @@ var init_service_accounts4 = __esm({
         const { workspace_id } = params;
         return this._client.get(path`/v1/organizations/workspaces/${workspace_id}/service_accounts/${serviceAccountID}`, {
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.service_accounts.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.service_accounts.retrieve", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/service_accounts/{service_account_id}",
             attributes: {
               "anthropic.organization.workspace.id": workspace_id,
@@ -60553,7 +62075,7 @@ var init_service_accounts4 = __esm({
         return this._client.post(path`/v1/organizations/workspaces/${workspace_id}/service_accounts/${serviceAccountID}`, {
           body,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.service_accounts.update", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.service_accounts.update", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/service_accounts/{service_account_id}",
             attributes: {
               "anthropic.organization.workspace.id": workspace_id,
@@ -60590,7 +62112,7 @@ var init_service_accounts4 = __esm({
         return this._client.getAPIList(path`/v1/organizations/workspaces/${workspaceID}/service_accounts`, PageCursor, {
           query,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.service_accounts.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.service_accounts.list", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/service_accounts",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.organization.workspace.id": workspaceID }
@@ -60631,7 +62153,7 @@ var init_service_accounts4 = __esm({
         return this._client.post(path`/v1/organizations/workspaces/${workspaceID}/service_accounts`, {
           body,
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.service_accounts.add", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.service_accounts.add", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/service_accounts",
             attributes: { "anthropic.organization.workspace.id": workspaceID },
             createdIDAttribute: "anthropic.organization.workspace.service_account.id",
@@ -60668,7 +62190,7 @@ var init_service_accounts4 = __esm({
         const { workspace_id } = params;
         return this._client.delete(path`/v1/organizations/workspaces/${workspace_id}/service_accounts/${serviceAccountID}`, {
           ...options,
-          __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.service_accounts.remove", options, {
+          __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.service_accounts.remove", options, {
             route: "/v1/organizations/workspaces/{workspace_id}/service_accounts/{service_account_id}",
             attributes: {
               "anthropic.organization.workspace.id": workspace_id,
@@ -60682,8 +62204,8 @@ var init_service_accounts4 = __esm({
 });
 
 // node_modules/@anthropic-ai/sdk/resources/organization/workspaces/workspaces.mjs
-var BAAConfirmationRequiredError, KeyProfileMismatchError, StorageProfileMismatchError, UserProfileClearedError, WorkspaceMemberLimitExceededError, WorkspacePolicyViolationError, StorageAttachedDuringArchiveError, WorkspaceCreatedIncompleteError, Workspaces7;
-var init_workspaces7 = __esm({
+var BAAConfirmationRequiredError, KeyProfileMismatchError, StorageProfileMismatchError, UserProfileClearedError, WorkspaceMemberLimitExceededError, WorkspacePolicyViolationError, StorageAttachedDuringArchiveError, WorkspaceCreatedIncompleteError, Workspaces8;
+var init_workspaces8 = __esm({
   "node_modules/@anthropic-ai/sdk/resources/organization/workspaces/workspaces.mjs"() {
     init_resource();
     init_members4();
@@ -60744,8 +62266,8 @@ var init_workspaces7 = __esm({
       WorkspaceCreatedIncompleteError2._errorName = "WorkspaceCreatedIncompleteError";
       return WorkspaceCreatedIncompleteError2;
     })();
-    Workspaces7 = /* @__PURE__ */ (() => {
-      class Workspaces8 extends APIResource {
+    Workspaces8 = /* @__PURE__ */ (() => {
+      class Workspaces9 extends APIResource {
         constructor() {
           super(...arguments);
           this.rateLimits = new RateLimits4(this._client);
@@ -60776,7 +62298,7 @@ var init_workspaces7 = __esm({
           return this._client.post("/v1/organizations/workspaces", {
             body,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.create", options, {
               route: "/v1/organizations/workspaces",
               createdIDAttribute: "anthropic.organization.workspace.id"
             })
@@ -60796,7 +62318,7 @@ var init_workspaces7 = __esm({
         retrieve(workspaceID, options) {
           return this._client.get(path`/v1/organizations/workspaces/${workspaceID}`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.retrieve", options, {
               route: "/v1/organizations/workspaces/{workspace_id}",
               attributes: { "anthropic.organization.workspace.id": workspaceID }
             })
@@ -60830,7 +62352,7 @@ var init_workspaces7 = __esm({
           return this._client.post(path`/v1/organizations/workspaces/${workspaceID}`, {
             body,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.update", options, {
               route: "/v1/organizations/workspaces/{workspace_id}",
               attributes: { "anthropic.organization.workspace.id": workspaceID }
             })
@@ -60851,7 +62373,7 @@ var init_workspaces7 = __esm({
           return this._client.getAPIList("/v1/organizations/workspaces", Page, {
             query,
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.list", options, {
               route: "/v1/organizations/workspaces",
               queryParams: [
                 "after_id",
@@ -60882,25 +62404,25 @@ var init_workspaces7 = __esm({
         archive(workspaceID, options) {
           return this._client.post(path`/v1/organizations/workspaces/${workspaceID}/archive`, {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.workspaces.archive", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.workspaces.archive", options, {
               route: "/v1/organizations/workspaces/{workspace_id}/archive",
               attributes: { "anthropic.organization.workspace.id": workspaceID }
             })
           });
         }
       }
-      Workspaces8.BAAConfirmationRequiredError = BAAConfirmationRequiredError;
-      Workspaces8.KeyProfileMismatchError = KeyProfileMismatchError;
-      Workspaces8.StorageProfileMismatchError = StorageProfileMismatchError;
-      Workspaces8.UserProfileClearedError = UserProfileClearedError;
-      Workspaces8.WorkspaceMemberLimitExceededError = WorkspaceMemberLimitExceededError;
-      Workspaces8.WorkspacePolicyViolationError = WorkspacePolicyViolationError;
-      Workspaces8.StorageAttachedDuringArchiveError = StorageAttachedDuringArchiveError;
-      Workspaces8.WorkspaceCreatedIncompleteError = WorkspaceCreatedIncompleteError;
-      Workspaces8.RateLimits = RateLimits4;
-      Workspaces8.Members = Members4;
-      Workspaces8.ServiceAccounts = ServiceAccounts4;
-      return Workspaces8;
+      Workspaces9.BAAConfirmationRequiredError = BAAConfirmationRequiredError;
+      Workspaces9.KeyProfileMismatchError = KeyProfileMismatchError;
+      Workspaces9.StorageProfileMismatchError = StorageProfileMismatchError;
+      Workspaces9.UserProfileClearedError = UserProfileClearedError;
+      Workspaces9.WorkspaceMemberLimitExceededError = WorkspaceMemberLimitExceededError;
+      Workspaces9.WorkspacePolicyViolationError = WorkspacePolicyViolationError;
+      Workspaces9.StorageAttachedDuringArchiveError = StorageAttachedDuringArchiveError;
+      Workspaces9.WorkspaceCreatedIncompleteError = WorkspaceCreatedIncompleteError;
+      Workspaces9.RateLimits = RateLimits4;
+      Workspaces9.Members = Members4;
+      Workspaces9.ServiceAccounts = ServiceAccounts4;
+      return Workspaces9;
     })();
   }
 });
@@ -60918,6 +62440,8 @@ var init_organization2 = __esm({
     init_external_keys2();
     init_invites2();
     init_invites2();
+    init_plugin_marketplaces2();
+    init_plugin_marketplaces2();
     init_rate_limits3();
     init_rate_limits3();
     init_users3();
@@ -60926,6 +62450,8 @@ var init_organization2 = __esm({
     init_analytics2();
     init_federation2();
     init_federation2();
+    init_plugins5();
+    init_plugins5();
     init_rbac_groups3();
     init_rbac_groups3();
     init_rbac_roles3();
@@ -60934,8 +62460,10 @@ var init_organization2 = __esm({
     init_service_accounts3();
     init_spend_limits2();
     init_spend_limits2();
-    init_workspaces7();
-    init_workspaces7();
+    init_telemetry_destinations2();
+    init_telemetry_destinations2();
+    init_workspaces8();
+    init_workspaces8();
     init_error();
     init_tracing();
     OrgMemberLimitExceededError = /* @__PURE__ */ (() => {
@@ -60978,13 +62506,16 @@ var init_organization2 = __esm({
           this.invites = new Invites2(this._client);
           this.serviceAccounts = new ServiceAccounts3(this._client);
           this.users = new Users3(this._client);
-          this.workspaces = new Workspaces7(this._client);
+          this.workspaces = new Workspaces8(this._client);
           this.rateLimits = new RateLimits3(this._client);
           this.complianceSettings = new ComplianceSettings2(this._client);
           this.analytics = new Analytics2(this._client);
           this.spendLimits = new SpendLimits2(this._client);
           this.rbacGroups = new RBACGroups3(this._client);
           this.rbacRoles = new RBACRoles3(this._client);
+          this.plugins = new Plugins5(this._client);
+          this.pluginMarketplaces = new PluginMarketplaces2(this._client);
+          this.telemetryDestinations = new TelemetryDestinations2(this._client);
         }
         /**
          * Retrieve information about the organization associated with the authenticated
@@ -60999,7 +62530,7 @@ var init_organization2 = __esm({
         retrieve(options) {
           return this._client.get("/v1/organizations/me", {
             ...options,
-            __span: startApiCallSpan(this._client, "anthropic.organization.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.organization.retrieve", options, {
               route: "/v1/organizations/me"
             })
           });
@@ -61027,7 +62558,7 @@ var init_organization2 = __esm({
       Organization3.ServiceAccounts = ServiceAccounts3;
       Organization3.Users = Users3;
       Organization3.CannotRemoveLastMemberError = CannotRemoveLastMemberError;
-      Organization3.Workspaces = Workspaces7;
+      Organization3.Workspaces = Workspaces8;
       Organization3.BAAConfirmationRequiredError = BAAConfirmationRequiredError;
       Organization3.KeyProfileMismatchError = KeyProfileMismatchError;
       Organization3.StorageProfileMismatchError = StorageProfileMismatchError;
@@ -61045,14 +62576,21 @@ var init_organization2 = __esm({
       Organization3.RBACGroupGrantsOwnerAccessError = RBACGroupGrantsOwnerAccessError;
       Organization3.RBACGroupOwnerAccessUnconfirmedError = RBACGroupOwnerAccessUnconfirmedError;
       Organization3.RBACRoles = RBACRoles3;
+      Organization3.Plugins = Plugins5;
+      Organization3.ScanFailedError = ScanFailedError;
+      Organization3.PluginNameTakenError = PluginNameTakenError;
+      Organization3.ScanPendingError = ScanPendingError;
+      Organization3.RegistrationPendingError = RegistrationPendingError;
+      Organization3.PluginMarketplaces = PluginMarketplaces2;
+      Organization3.TelemetryDestinations = TelemetryDestinations2;
       return Organization3;
     })();
   }
 });
 
 // node_modules/@anthropic-ai/sdk/resources/skills/versions.mjs
-var Versions4;
-var init_versions4 = __esm({
+var Versions5;
+var init_versions5 = __esm({
   "node_modules/@anthropic-ai/sdk/resources/skills/versions.mjs"() {
     init_resource();
     init_pagination();
@@ -61060,7 +62598,7 @@ var init_versions4 = __esm({
     init_tracing();
     init_uploads();
     init_path();
-    Versions4 = class extends APIResource {
+    Versions5 = class extends APIResource {
       /**
        * Create Skill Version
        *
@@ -61068,6 +62606,7 @@ var init_versions4 = __esm({
        * @throws {CMEKKeyDisabledError}
        * @throws {CMEKKeyNetworkBlockedError}
        * @throws {OrganizationOnHoldError}
+       * @throws {StorageQuotaExceededError}
        * @throws {CMEKContextUnavailableError}
        *
        * @example
@@ -61087,7 +62626,7 @@ var init_versions4 = __esm({
             { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
             options?.headers
           ]),
-          __span: startApiCallSpan(this._client, "anthropic.skills.versions.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.skills.versions.create", options, {
             route: "/v1/skills/{skill_id}/versions",
             attributes: { "anthropic.skill.id": skillID },
             createdIDAttribute: "anthropic.skill.version.id"
@@ -61116,7 +62655,7 @@ var init_versions4 = __esm({
             { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
             options?.headers
           ]),
-          __span: startApiCallSpan(this._client, "anthropic.skills.versions.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.skills.versions.retrieve", options, {
             route: "/v1/skills/{skill_id}/versions/{version}",
             attributes: { "anthropic.skill.id": skill_id, "anthropic.skill.version.id": version2 }
           })
@@ -61147,7 +62686,7 @@ var init_versions4 = __esm({
             { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
             options?.headers
           ]),
-          __span: startApiCallSpan(this._client, "anthropic.skills.versions.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.skills.versions.list", options, {
             route: "/v1/skills/{skill_id}/versions",
             queryParams: ["limit", "page"],
             attributes: { "anthropic.skill.id": skillID }
@@ -61176,7 +62715,7 @@ var init_versions4 = __esm({
             { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
             options?.headers
           ]),
-          __span: startApiCallSpan(this._client, "anthropic.skills.versions.delete", options, {
+          __span: startAPICallSpan(this._client, "anthropic.skills.versions.delete", options, {
             route: "/v1/skills/{skill_id}/versions/{version}",
             attributes: { "anthropic.skill.id": skill_id, "anthropic.skill.version.id": version2 }
           })
@@ -61191,8 +62730,8 @@ var SkillReadBlockedUndecryptableError, Skills4;
 var init_skills5 = __esm({
   "node_modules/@anthropic-ai/sdk/resources/skills/skills.mjs"() {
     init_resource();
-    init_versions4();
-    init_versions4();
+    init_versions5();
+    init_versions5();
     init_error();
     init_pagination();
     init_headers();
@@ -61209,7 +62748,7 @@ var init_skills5 = __esm({
       class Skills5 extends APIResource {
         constructor() {
           super(...arguments);
-          this.versions = new Versions4(this._client);
+          this.versions = new Versions5(this._client);
         }
         /**
          * Create Skill
@@ -61218,6 +62757,7 @@ var init_skills5 = __esm({
          * @throws {CMEKKeyDisabledError}
          * @throws {CMEKKeyNetworkBlockedError}
          * @throws {OrganizationOnHoldError}
+         * @throws {StorageQuotaExceededError}
          * @throws {CMEKContextUnavailableError}
          *
          * @example
@@ -61236,7 +62776,7 @@ var init_skills5 = __esm({
               { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
               options?.headers
             ]),
-            __span: startApiCallSpan(this._client, "anthropic.skills.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.skills.create", options, {
               route: "/v1/skills",
               createdIDAttribute: "anthropic.skill.id"
             })
@@ -61261,7 +62801,7 @@ var init_skills5 = __esm({
               { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
               options?.headers
             ]),
-            __span: startApiCallSpan(this._client, "anthropic.skills.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.skills.retrieve", options, {
               route: "/v1/skills/{skill_id}",
               attributes: { "anthropic.skill.id": skillID }
             })
@@ -61290,7 +62830,7 @@ var init_skills5 = __esm({
               { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
               options?.headers
             ]),
-            __span: startApiCallSpan(this._client, "anthropic.skills.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.skills.list", options, {
               route: "/v1/skills",
               queryParams: ["limit", "page", "source"]
             })
@@ -61315,7 +62855,7 @@ var init_skills5 = __esm({
               { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
               options?.headers
             ]),
-            __span: startApiCallSpan(this._client, "anthropic.skills.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.skills.delete", options, {
               route: "/v1/skills/{skill_id}",
               attributes: { "anthropic.skill.id": skillID }
             })
@@ -61323,7 +62863,7 @@ var init_skills5 = __esm({
         }
       }
       Skills5.SkillReadBlockedUndecryptableError = SkillReadBlockedUndecryptableError;
-      Skills5.Versions = Versions4;
+      Skills5.Versions = Versions5;
       return Skills5;
     })();
   }
@@ -61364,7 +62904,7 @@ var init_action_urls2 = __esm({
             options?.headers
           ]),
           __sensitiveProperties: [["url"]],
-          __span: startApiCallSpan(this._client, "anthropic.user_profiles.action_urls.create", options, {
+          __span: startAPICallSpan(this._client, "anthropic.user_profiles.action_urls.create", options, {
             route: "/v1/user_profiles/{user_profile_id}/action_urls",
             attributes: { "anthropic.user_profile.id": userProfileID }
           })
@@ -61438,7 +62978,7 @@ var init_user_profiles2 = __esm({
               { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
               options?.headers
             ]),
-            __span: startApiCallSpan(this._client, "anthropic.user_profiles.create", options, {
+            __span: startAPICallSpan(this._client, "anthropic.user_profiles.create", options, {
               route: "/v1/user_profiles",
               createdIDAttribute: "anthropic.user_profile.id"
             })
@@ -61466,7 +63006,7 @@ var init_user_profiles2 = __esm({
               { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
               options?.headers
             ]),
-            __span: startApiCallSpan(this._client, "anthropic.user_profiles.retrieve", options, {
+            __span: startAPICallSpan(this._client, "anthropic.user_profiles.retrieve", options, {
               route: "/v1/user_profiles/{user_profile_id}",
               attributes: { "anthropic.user_profile.id": userProfileID }
             })
@@ -61497,7 +63037,7 @@ var init_user_profiles2 = __esm({
               { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
               options?.headers
             ]),
-            __span: startApiCallSpan(this._client, "anthropic.user_profiles.update", options, {
+            __span: startAPICallSpan(this._client, "anthropic.user_profiles.update", options, {
               route: "/v1/user_profiles/{user_profile_id}",
               attributes: { "anthropic.user_profile.id": userProfileID }
             })
@@ -61527,7 +63067,7 @@ var init_user_profiles2 = __esm({
               { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
               options?.headers
             ]),
-            __span: startApiCallSpan(this._client, "anthropic.user_profiles.list", options, {
+            __span: startAPICallSpan(this._client, "anthropic.user_profiles.list", options, {
               route: "/v1/user_profiles",
               queryParams: ["enforcement_status", "limit", "order", "order_by", "page"]
             })
@@ -61555,7 +63095,7 @@ var init_user_profiles2 = __esm({
               { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
               options?.headers
             ]),
-            __span: startApiCallSpan(this._client, "anthropic.user_profiles.delete", options, {
+            __span: startAPICallSpan(this._client, "anthropic.user_profiles.delete", options, {
               route: "/v1/user_profiles/{user_profile_id}",
               attributes: { "anthropic.user_profile.id": userProfileID }
             })
@@ -61596,12 +63136,12 @@ var init_error_classes = __esm({
     init_organization();
     init_users2();
     init_eligibility_lists();
+    init_plugins5();
     init_rbac_groups3();
-    init_workspaces7();
+    init_workspaces8();
     init_claude_tag();
     init_connector_requests();
     init_connectors2();
-    init_plugins3();
     init_rbac_groups2();
     init_spend_limits();
     init_workspaces4();
@@ -61671,6 +63211,7 @@ var init_error_classes = __esm({
       ["400 ip_allowlist_would_lock_out", BetaIPAllowlistWouldLockOutError],
       ["400 key_profile_mismatch", KeyProfileMismatchError],
       ["400 legal_attestation_required", BetaLegalAttestationRequiredError],
+      ["400 mcp_server_name_invalid", BetaMCPServerNameInvalidError],
       ["400 media_download_failed", MediaDownloadFailedError],
       ["400 media_processing_failed", MediaProcessingFailedError],
       ["400 org_api_key_limit_exceeded", OrgAPIKeyLimitExceededError],
@@ -61693,11 +63234,12 @@ var init_error_classes = __esm({
       ["400 repository_not_available", BetaRepositoryNotAvailableError],
       ["400 repository_read_only", BetaRepositoryReadOnlyError],
       ["400 repository_renamed", BetaRepositoryRenamedError],
+      ["400 repository_writable", BetaRepositoryWritableError],
       ["400 request_body_encoding_invalid", RequestBodyEncodingInvalidError],
       ["400 request_body_encoding_unsupported", RequestBodyEncodingUnsupportedError],
       ["400 request_body_timeout", BetaRequestBodyTimeoutError],
       ["400 request_json_values_limit_exceeded", RequestJSONValuesLimitExceededError],
-      ["400 scan_failed", BetaScanFailedError],
+      ["400 scan_failed", ScanFailedError],
       ["400 settings_document_limit_exceeded", BetaSettingsDocumentLimitExceededError],
       ["400 settings_history_limit_exceeded", BetaSettingsHistoryLimitExceededError],
       ["400 slack_channel_set_up_settings_refused", BetaSlackChannelSetUpSettingsRefusedError],
@@ -61726,7 +63268,7 @@ var init_error_classes = __esm({
       ["400 tool_reference_unresolved", ToolReferenceUnresolvedError],
       ["400 transcripts_storage_required", BetaTranscriptsStorageRequiredError],
       ["400 unknown_tag_key", BetaUnknownTagKeyError],
-      ["400 unsupported_charset", BetaUnsupportedCharsetError],
+      ["400 unsupported_charset", UnsupportedCharsetError],
       ["400 unsupported_region", BetaUnsupportedRegionError],
       ["400 user_profile_cleared", UserProfileClearedError],
       ["400 user_profile_not_found", UserProfileNotFoundError],
@@ -61770,9 +63312,9 @@ var init_error_classes = __esm({
       ["409 gcp_project_controlled_by_another_organization", BetaGCPProjectControlledByAnotherOrganizationError],
       ["409 ip_allowlist_busy", BetaIPAllowlistBusyError],
       ["409 ip_allowlist_version_mismatch", BetaIPAllowlistVersionMismatchError],
-      ["409 plugin_name_taken", BetaPluginNameTakenError],
-      ["409 scan_pending", BetaScanPendingError],
-      ["409 skill_name_taken", BetaSkillNameTakenError],
+      ["409 plugin_name_taken", PluginNameTakenError],
+      ["409 scan_pending", ScanPendingError],
+      ["409 skill_name_taken", SkillNameTakenError],
       ["409 skill_read_blocked_undecryptable", SkillReadBlockedUndecryptableError],
       ["409 slack_channel_set_up_settings_conflict", BetaSlackChannelSetUpSettingsConflictError],
       ["409 storage_already_registered", BetaStorageAlreadyRegisteredError],
@@ -61791,7 +63333,7 @@ var init_error_classes = __esm({
       ["503 change_outcome_unknown", ChangeOutcomeUnknownError],
       ["503 cmek_context_unavailable", CMEKContextUnavailableError],
       ["503 cmek_key_unreachable", CMEKKeyUnreachableError],
-      ["503 registration_pending", BetaRegistrationPendingError],
+      ["503 registration_pending", RegistrationPendingError],
       ["503 storage_not_ready", StorageNotReadyError],
       ["503 workspace_created_incomplete", WorkspaceCreatedIncompleteError],
       ["529 compaction_unavailable", CompactionUnavailableError]
@@ -62705,7 +64247,7 @@ var init_models2 = __esm({
             { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
             options?.headers
           ]),
-          __span: startApiCallSpan(this._client, "anthropic.models.retrieve", options, {
+          __span: startAPICallSpan(this._client, "anthropic.models.retrieve", options, {
             route: "/v1/models/{model_id}",
             attributes: { "anthropic.model.id": modelID }
           })
@@ -62737,7 +64279,7 @@ var init_models2 = __esm({
             { ...workspace_id != null ? { "anthropic-workspace-id": workspace_id } : void 0 },
             options?.headers
           ]),
-          __span: startApiCallSpan(this._client, "anthropic.models.list", options, {
+          __span: startAPICallSpan(this._client, "anthropic.models.list", options, {
             route: "/v1/models",
             queryParams: ["after_id", "before_id", "lifecycle", "limit"]
           })
@@ -63334,7 +64876,7 @@ var init_client = __esm({
             return await contextManager().with(trace.setSpan(contextManager().active(), span), request2);
           } catch (error63) {
             const result = { status: "error", options, error: error63 };
-            guardTracing(this, () => endApiCallSpan(span, result));
+            guardTracing(this, () => endAPICallSpan(span, result));
             throw error63;
           }
         }
@@ -63826,11 +65368,11 @@ var init_client = __esm({
       Anthropic2.BetaExternalKeyNotFoundError = BetaExternalKeyNotFoundError;
       Anthropic2.BetaExternalKeyProviderMismatchError = BetaExternalKeyProviderMismatchError;
       Anthropic2.BetaGCPProjectNotVerifiedError = BetaGCPProjectNotVerifiedError;
+      Anthropic2.BetaMCPServerNameInvalidError = BetaMCPServerNameInvalidError;
       Anthropic2.BetaOrganizationNotEnrolledInBetaError = BetaOrganizationNotEnrolledInBetaError;
       Anthropic2.BetaRegionNotSupportedError = BetaRegionNotSupportedError;
       Anthropic2.BetaRequestBodyTimeoutError = BetaRequestBodyTimeoutError;
       Anthropic2.BetaStorageNotApprovedError = BetaStorageNotApprovedError;
-      Anthropic2.BetaUnsupportedCharsetError = BetaUnsupportedCharsetError;
       Anthropic2.BetaIPNotInAllowedRangeError = BetaIPNotInAllowedRangeError;
       Anthropic2.BetaRemoteSessionsNotEnabledError = BetaRemoteSessionsNotEnabledError;
       Anthropic2.BetaGCPProjectControlledByAnotherOrganizationError = BetaGCPProjectControlledByAnotherOrganizationError;
@@ -63847,11 +65389,13 @@ var init_client = __esm({
       Anthropic2.RequestBodyEncodingInvalidError = RequestBodyEncodingInvalidError;
       Anthropic2.RequestBodyEncodingUnsupportedError = RequestBodyEncodingUnsupportedError;
       Anthropic2.RequestJSONValuesLimitExceededError = RequestJSONValuesLimitExceededError;
+      Anthropic2.UnsupportedCharsetError = UnsupportedCharsetError;
       Anthropic2.WorkspaceHumanReviewDisabledError = WorkspaceHumanReviewDisabledError;
       Anthropic2.LinkedOrganizationBillingUnavailableError = LinkedOrganizationBillingUnavailableError;
       Anthropic2.LinkedOrganizationSpendLimitReachedError = LinkedOrganizationSpendLimitReachedError;
       Anthropic2.LinkedBillingRequiredError = LinkedBillingRequiredError;
       Anthropic2.SandboxEgressRestrictedError = SandboxEgressRestrictedError;
+      Anthropic2.SkillNameTakenError = SkillNameTakenError;
       Anthropic2.RequestBodyTooLargeAfterDecodingError = RequestBodyTooLargeAfterDecodingError;
       Anthropic2.ContractSpendLimitReachedError = ContractSpendLimitReachedError;
       Anthropic2.EnforcedSpendLimitReachedError = EnforcedSpendLimitReachedError;
